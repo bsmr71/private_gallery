@@ -16,6 +16,9 @@ const STATS_KEY = '@vault_offline_stats';
 let localFilesMap = new Map();
 let isInitialized = false;
 const activeDownloads = new Set();
+const visibleDownloadQueue = [];
+let activeVisibleWorkers = 0;
+const MAX_VISIBLE_WORKERS = 4;
 const activeThumbBuilds = new Map();
 const listeners = new Set();
 
@@ -89,7 +92,7 @@ export const LocalVaultService = {
                     }
                 } catch (legacyErr) {
                     console.warn('[LocalVaultService] Legacy AsyncStorage index too large or corrupt, clearing key & recovering from disk:', legacyErr?.message || legacyErr);
-                    AsyncStorage.removeItem(INDEX_KEY).catch(() => {});
+                    AsyncStorage.removeItem(INDEX_KEY).catch(() => { });
                 }
             }
 
@@ -219,7 +222,7 @@ export const LocalVaultService = {
                 const entry = localFilesMap.get(driveIdStr);
                 if (idStr && !localFilesMap.has(idStr)) {
                     localFilesMap.set(idStr, { ...entry, mediaId: idStr, driveFileId: driveIdStr });
-                    this._persistIndex().catch(() => {});
+                    this._persistIndex().catch(() => { });
                 }
                 return entry;
             }
@@ -235,7 +238,7 @@ export const LocalVaultService = {
                 ) {
                     if (idStr && !localFilesMap.has(idStr)) {
                         localFilesMap.set(idStr, { ...entry, mediaId: idStr });
-                        this._persistIndex().catch(() => {});
+                        this._persistIndex().catch(() => { });
                     }
                     return entry;
                 }
@@ -337,7 +340,7 @@ export const LocalVaultService = {
                 if (entry.localThumbUri && entry.localThumbUri !== entry.localUri) {
                     await FileSystemLegacy.deleteAsync(entry.localThumbUri, { idempotent: true });
                 }
-            } catch (e) {}
+            } catch (e) { }
             localFilesMap.delete(idStr);
             await this._persistIndex();
             notifyListeners();
@@ -418,7 +421,7 @@ export const LocalVaultService = {
                     );
                     if (manipulated && manipulated.uri) {
                         await FileSystemLegacy.copyAsync({ from: manipulated.uri, to: thumbDest });
-                        try { await FileSystemLegacy.deleteAsync(manipulated.uri, { idempotent: true }); } catch (e) {}
+                        try { await FileSystemLegacy.deleteAsync(manipulated.uri, { idempotent: true }); } catch (e) { }
                         createdThumbUri = thumbDest;
                     }
                 } catch (manipErr) {
@@ -490,7 +493,7 @@ export const LocalVaultService = {
                         });
                     }
                 }
-            } catch (e) {}
+            } catch (e) { }
 
             items.forEach((it) => {
                 if (it && it.id) {
@@ -502,7 +505,7 @@ export const LocalVaultService = {
             await FileSystemLegacy.writeAsStringAsync(CATALOG_FILE, JSON.stringify(mergedList));
 
             if (stats) {
-                await AsyncStorage.setItem(STATS_KEY, JSON.stringify(stats)).catch(() => {});
+                await AsyncStorage.setItem(STATS_KEY, JSON.stringify(stats)).catch(() => { });
             }
         } catch (err) {
             console.warn('[LocalVaultService] Failed to save offline catalog:', err);
@@ -595,7 +598,7 @@ export const LocalVaultService = {
                     }
                 }
             }
-        } catch (e) {}
+        } catch (e) { }
 
         // Apply album filter if requested
         if (albumId) {
@@ -727,11 +730,44 @@ export const LocalVaultService = {
                     );
                     if (manipulated && manipulated.uri) {
                         await FileSystemLegacy.copyAsync({ from: manipulated.uri, to: thumbDest });
-                        try { await FileSystemLegacy.deleteAsync(manipulated.uri, { idempotent: true }); } catch (e) {}
+                        try { await FileSystemLegacy.deleteAsync(manipulated.uri, { idempotent: true }); } catch (e) { }
                         savedThumbUri = thumbDest;
                     }
                 } catch (photoThumbErr) {
                     // Non-fatal: will be lazily generated on first render if needed
+                }
+            } else if (extraMeta.alreadyEncrypted && CryptoService.isNativeCryptoAvailable()) {
+                // Downloaded .enc from Google Drive: decrypt to temp once to build instant 0ms local thumbnail!
+                const tempDecUri = `${FileSystemLegacy.cacheDirectory}thumb_dec_${mediaId}_${Date.now()}.${isVideo ? 'mp4' : 'jpg'}`;
+                try {
+                    await CryptoService.decryptFile(finalTargetUri, tempDecUri);
+                    const thumbDest = `${VAULT_DIR}thumb_${mediaId}.jpg`;
+                    if (isVideo) {
+                        const VideoThumbnails = require('expo-video-thumbnails');
+                        if (VideoThumbnails?.getThumbnailAsync) {
+                            const vt = await VideoThumbnails.getThumbnailAsync(tempDecUri, { time: 500, quality: 0.75 });
+                            if (vt?.uri) {
+                                await FileSystemLegacy.copyAsync({ from: vt.uri, to: thumbDest });
+                                try { await FileSystemLegacy.deleteAsync(vt.uri, { idempotent: true }); } catch (e) { }
+                                savedThumbUri = thumbDest;
+                            }
+                        }
+                    } else {
+                        const manipulated = await ImageManipulator.manipulateAsync(
+                            tempDecUri,
+                            [{ resize: { width: 360 } }],
+                            { compress: 0.72, format: ImageManipulator.SaveFormat.JPEG }
+                        );
+                        if (manipulated && manipulated.uri) {
+                            await FileSystemLegacy.copyAsync({ from: manipulated.uri, to: thumbDest });
+                            try { await FileSystemLegacy.deleteAsync(manipulated.uri, { idempotent: true }); } catch (e) { }
+                            savedThumbUri = thumbDest;
+                        }
+                    }
+                } catch (encThumbErr) {
+                    // Non-fatal fallback
+                } finally {
+                    try { await FileSystemLegacy.deleteAsync(tempDecUri, { idempotent: true }); } catch (e) { }
                 }
             }
 
@@ -911,7 +947,7 @@ export const LocalVaultService = {
                                         const th = await VideoThumbnails.getThumbnailAsync(tempPath, { time: 500, quality: 0.75 });
                                         if (th?.uri) tempThumbPath = th.uri;
                                     }
-                                } catch (vtErr) {}
+                                } catch (vtErr) { }
                             }
 
                             const savedUri = await this.saveSyncedAsset(idStr, tempPath, filename, mimeType, {
@@ -929,9 +965,9 @@ export const LocalVaultService = {
                             }
                         }
                     } finally {
-                        try { await FileSystemLegacy.deleteAsync(tempPath, { idempotent: true }); } catch (e) {}
+                        try { await FileSystemLegacy.deleteAsync(tempPath, { idempotent: true }); } catch (e) { }
                         if (tempThumbPath) {
-                            try { await FileSystemLegacy.deleteAsync(tempThumbPath, { idempotent: true }); } catch (e) {}
+                            try { await FileSystemLegacy.deleteAsync(tempThumbPath, { idempotent: true }); } catch (e) { }
                         }
                     }
                 }
@@ -963,7 +999,7 @@ export const LocalVaultService = {
                                 const th = await VideoThumbnails.getThumbnailAsync(tempSrvPath, { time: 500, quality: 0.75 });
                                 if (th?.uri) tempSrvThumb = th.uri;
                             }
-                        } catch (vtErr) {}
+                        } catch (vtErr) { }
                     }
                     const savedUri = await this.saveSyncedAsset(idStr, tempSrvPath, filename, mimeType, {
                         driveFileId: driveId,
@@ -980,13 +1016,49 @@ export const LocalVaultService = {
         } catch (srvErr) {
             console.warn(`[LocalVaultService] Server download failed for ${idStr}:`, srvErr?.message || srvErr);
         } finally {
-            try { await FileSystemLegacy.deleteAsync(tempSrvPath, { idempotent: true }); } catch (e) {}
+            try { await FileSystemLegacy.deleteAsync(tempSrvPath, { idempotent: true }); } catch (e) { }
             if (tempSrvThumb) {
-                try { await FileSystemLegacy.deleteAsync(tempSrvThumb, { idempotent: true }); } catch (e) {}
+                try { await FileSystemLegacy.deleteAsync(tempSrvThumb, { idempotent: true }); } catch (e) { }
             }
         }
 
         return false;
+    },
+
+    /**
+     * Bounded-concurrency auto-cache for visible grid tiles so encrypted Google Drive items
+     * automatically download & render their real thumbnails as you scroll (no need to tap one by one!).
+     */
+    queueVisibleAutoCache(mediaItem) {
+        if (!mediaItem || !mediaItem.id || SecurityService.isDecoyMode()) return;
+        const idStr = String(mediaItem.id);
+        if (this.hasLocalMedia(mediaItem) || activeDownloads.has(idStr)) return;
+        if (visibleDownloadQueue.some((it) => String(it.id) === idStr)) return;
+
+        // Prioritize newest visible tiles (keep queue bounded to 60 most recent visible tiles)
+        visibleDownloadQueue.unshift(mediaItem);
+        if (visibleDownloadQueue.length > 60) {
+            visibleDownloadQueue.pop();
+        }
+
+        const runNext = () => {
+            while (activeVisibleWorkers < MAX_VISIBLE_WORKERS && visibleDownloadQueue.length > 0) {
+                const nextItem = visibleDownloadQueue.shift();
+                if (!nextItem) break;
+                const nextId = String(nextItem.id);
+                if (this.hasLocalMedia(nextItem) || activeDownloads.has(nextId)) continue;
+
+                activeVisibleWorkers++;
+                this.cacheMediaFromCloud(nextItem)
+                    .catch(() => {})
+                    .finally(() => {
+                        activeVisibleWorkers--;
+                        runNext();
+                    });
+            }
+        };
+
+        runNext();
     },
 
     /**
@@ -1022,7 +1094,7 @@ export const LocalVaultService = {
         if (entry) {
             try {
                 await FileSystemLegacy.deleteAsync(entry.localUri, { idempotent: true });
-            } catch (e) {}
+            } catch (e) { }
             localFilesMap.delete(idStr);
             await this._persistIndex();
             console.log(`[LocalVaultService] Deleted media ${idStr} from local vault`);
@@ -1162,7 +1234,7 @@ export const LocalVaultService = {
                 const { Image: ExpoImage } = require('expo-image');
                 if (ExpoImage?.clearMemoryCache) await ExpoImage.clearMemoryCache();
                 if (directPulledCount > 0 && ExpoImage?.clearDiskCache) await ExpoImage.clearDiskCache();
-            } catch (cacheErr) {}
+            } catch (cacheErr) { }
 
             const totalLocal = (await this.getOfflineMediaCatalog({ albumId })).length;
             this._isDownloadingAll = false;
@@ -1298,7 +1370,7 @@ export const LocalVaultService = {
 
     _notifyAutoSync(status) {
         this._autoSyncListeners.forEach((cb) => {
-            try { cb(status); } catch (e) {}
+            try { cb(status); } catch (e) { }
         });
     },
 
@@ -1361,7 +1433,7 @@ export const LocalVaultService = {
                             await FileSystemLegacy.downloadAsync(thumbUrl, targetThumbUri, {
                                 headers: token ? { Authorization: `Bearer ${token}` } : {},
                             });
-                        } catch (tErr) {}
+                        } catch (tErr) { }
                     }
 
                     // 2. Download full media file

@@ -26,6 +26,18 @@ export default function VideoGridThumbnail({ item, style }) {
             return;
         }
 
+        // Auto-queue encrypted Google Drive videos as they appear in grid so thumbnails populate automatically
+        if (item?.drive_file_id && !LocalVaultService.hasLocalMedia(item)) {
+            LocalVaultService.queueVisibleAutoCache(item);
+        }
+
+        const unsub = LocalVaultService.subscribe(() => {
+            const freshThumb = LocalVaultService.getLocalThumbUri(item);
+            if (freshThumb) {
+                setThumbUri(freshThumb);
+            }
+        });
+
         let isMounted = true;
 
         async function resolveVideoThumbnail() {
@@ -73,6 +85,7 @@ export default function VideoGridThumbnail({ item, style }) {
 
         return () => {
             isMounted = false;
+            unsub && unsub();
         };
     }, [idStr, localVaultThumb]);
 

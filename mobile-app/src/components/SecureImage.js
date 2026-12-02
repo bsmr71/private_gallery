@@ -22,6 +22,7 @@ export default function SecureImage({
     const [useCloudFallback, setUseCloudFallback] = useState(false);
     const [useThumbnailFallback, setUseThumbnailFallback] = useState(false);
     const [decryptedLocalUri, setDecryptedLocalUri] = useState(null);
+    const [vaultTick, setVaultTick] = useState(0);
 
     // Check synchronous local file in private vault for 0ms instant loading
     let syncLocalUri = null;
@@ -38,6 +39,21 @@ export default function SecureImage({
     const hasEncryptedLocalVault = Boolean(
         mediaId && !syncLocalUri && !useCloudFallback && LocalVaultService.hasLocalMedia(mediaId)
     );
+
+    // Auto-download encrypted Google Drive tiles as they scroll into view (so grid thumbnails load automatically!)
+    useEffect(() => {
+        if (syncLocalUri || decryptedLocalUri || hasEncryptedLocalVault) return;
+        const isDriveItem = Boolean(mediaId && typeof mediaId === 'object' && mediaId.drive_file_id);
+        if (!isDriveItem || rawUri) return;
+
+        LocalVaultService.queueVisibleAutoCache(mediaId);
+        const unsub = LocalVaultService.subscribe(() => {
+            if (LocalVaultService.hasLocalMedia(mediaId)) {
+                setVaultTick((t) => t + 1);
+            }
+        });
+        return () => unsub && unsub();
+    }, [mediaId, syncLocalUri, decryptedLocalUri, hasEncryptedLocalVault, rawUri, vaultTick]);
 
     // Reset fallback state when source or mediaId changes
     useEffect(() => {
