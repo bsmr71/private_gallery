@@ -20,6 +20,7 @@ import { ApiService } from '../services/api';
 import SecureImage from '../components/SecureImage';
 import SFSymbol from '../components/SFSymbol';
 import { SecurityService, useDecoyMode, useAppLocked } from '../services/securityService';
+import { LocalVaultService } from '../services/localVaultService';
 import SecureVaultUnlockModal from '../components/SecureVaultUnlockModal';
 import SecureVaultScreen from './SecureVaultScreen';
 import DuplicatesModal from '../components/DuplicatesModal';
@@ -35,7 +36,7 @@ export default function AlbumsScreen({ navigation }) {
     const isDecoy = useDecoyMode();
     const isLocked = useAppLocked();
     const [albums, setAlbums] = useState([]);
-    const [loading, setLoading] = useState(true);
+    const [loading, setLoading] = useState(false);
     const [refreshing, setRefreshing] = useState(false);
     const [modalVisible, setModalVisible] = useState(false);
     const [newAlbumName, setNewAlbumName] = useState('');
@@ -51,6 +52,33 @@ export default function AlbumsScreen({ navigation }) {
     const [duplicateCount, setDuplicateCount] = useState(0);
     const [downloadingAlbumId, setDownloadingAlbumId] = useState(null);
 
+    const loadLocalAlbums = useCallback(async () => {
+        if (SecurityService.isDecoyMode()) return [];
+        try {
+            const localItems = await LocalVaultService.getOfflineMediaCatalog();
+            const map = new Map();
+            for (const item of localItems) {
+                const name = (item.album_name || '').trim();
+                if (!name) continue;
+                const key = item.album_id ? String(item.album_id) : `local_${name.toLowerCase()}`;
+                if (!map.has(key)) {
+                    map.set(key, {
+                        id: item.album_id || key,
+                        name,
+                        media_count: 1,
+                        cover_url: LocalVaultService.getLocalThumbUri(item) || item.thumbnail_url || null,
+                        cover_media_id: item.id,
+                    });
+                } else {
+                    map.get(key).media_count += 1;
+                }
+            }
+            return Array.from(map.values());
+        } catch (e) {
+            return [];
+        }
+    }, []);
+
     const fetchAlbums = useCallback(async () => {
         if (SecurityService.isDecoyMode()) {
             setAlbums([]);
@@ -59,18 +87,29 @@ export default function AlbumsScreen({ navigation }) {
             return;
         }
 
+        // 1. Local-first: display local vault albums instantly (< 30ms) with zero spinner
+        const localAlbums = await loadLocalAlbums();
+        if (localAlbums.length > 0) {
+            setAlbums((prev) => (prev.length === 0 ? localAlbums : prev));
+        }
+
+        // 2. Refresh from server silently in background
         try {
             const res = await ApiService.getAlbums();
-            if (res.success) {
+            if (res && res.success && Array.isArray(res.data)) {
                 setAlbums(res.data);
             }
         } catch (e) {
-            console.warn('Fetch albums error', e);
+            // Offline: keep local albums
+            if (localAlbums.length > 0) {
+                setAlbums(localAlbums);
+            }
+            console.warn('Fetch albums offline fallback:', e?.message || e);
         } finally {
             setLoading(false);
             setRefreshing(false);
         }
-    }, []);
+    }, [loadLocalAlbums]);
 
     const fetchDuplicateCount = useCallback(async () => {
         if (SecurityService.isDecoyMode()) return;

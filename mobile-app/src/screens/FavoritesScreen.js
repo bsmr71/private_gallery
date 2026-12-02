@@ -17,6 +17,7 @@ import PhotoViewerModal from '../components/PhotoViewerModal';
 import SecureImage from '../components/SecureImage';
 import SFSymbol from '../components/SFSymbol';
 import { SecurityService, useDecoyMode, useAppLocked } from '../services/securityService';
+import { LocalVaultService } from '../services/localVaultService';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
@@ -29,7 +30,7 @@ export default function FavoritesScreen() {
     const isDecoy = useDecoyMode();
     const isLocked = useAppLocked();
     const [mediaItems, setMediaItems] = useState([]);
-    const [loading, setLoading] = useState(true);
+    const [loading, setLoading] = useState(false);
     const [refreshing, setRefreshing] = useState(false);
     const [viewerVisible, setViewerVisible] = useState(false);
     const [selectedIdx, setSelectedIdx] = useState(0);
@@ -46,14 +47,22 @@ export default function FavoritesScreen() {
             return;
         }
 
+        // 1. Local-first: load offline favorites instantly with zero loading spinner
         try {
-            setLoading(true);
-            const res = await ApiService.getMedia({ favorite: 1, per_page: 50 });
-            if (res.success) {
+            const localFavs = await LocalVaultService.getOfflineMediaCatalog({ filterTab: 'favorites' });
+            if (localFavs && localFavs.length > 0) {
+                setMediaItems((prev) => (prev.length === 0 ? localFavs : prev));
+            }
+        } catch (e) {}
+
+        // 2. Refresh from server silently in background
+        try {
+            const res = await ApiService.getMedia({ favorite: 1, per_page: 100 });
+            if (res && res.success && Array.isArray(res.data)) {
                 setMediaItems(res.data);
             }
         } catch (e) {
-            console.warn('Fetch favorites error', e);
+            console.warn('Fetch favorites offline fallback:', e?.message || e);
         } finally {
             setLoading(false);
             setRefreshing(false);

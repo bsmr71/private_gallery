@@ -1,4 +1,5 @@
 import * as FileSystemLegacy from 'expo-file-system/legacy';
+import * as ImageManipulator from 'expo-image-manipulator';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SecurityService } from './securityService';
 import { MediaUrlHelper } from './mediaUrl';
@@ -13,6 +14,7 @@ const STATS_KEY = '@vault_offline_stats';
 let localFilesMap = new Map();
 let isInitialized = false;
 const activeDownloads = new Set();
+const activeThumbBuilds = new Map();
 const listeners = new Set();
 
 function notifyListeners() {
@@ -299,24 +301,103 @@ export const LocalVaultService = {
     },
 
     /**
-     * Get local thumbnail file:// URI for an item.
-     * Returns string URI if cached locally, or null.
+     * Get local thumbnail file:// URI for an item (0ms synchronous).
+     * NEVER returns encrypted .enc files or video files to Image components.
      */
     getLocalThumbUri(mediaIdOrItem) {
         if (!mediaIdOrItem || SecurityService.isDecoyMode()) return null;
-        if (typeof mediaIdOrItem === 'object' && mediaIdOrItem.localThumbUri) {
+        if (typeof mediaIdOrItem === 'object' && mediaIdOrItem.localThumbUri && !mediaIdOrItem.localThumbUri.endsWith('.enc')) {
             return mediaIdOrItem.localThumbUri;
         }
         const entry = this._resolveEntry(mediaIdOrItem);
         if (!entry) return null;
-        if (entry.localThumbUri) return entry.localThumbUri;
-        // Never return video files as image thumbnail URIs
+        if (entry.localThumbUri && !entry.localThumbUri.endsWith('.enc')) {
+            return entry.localThumbUri;
+        }
+        // Never return video files or encrypted .enc files directly as image thumbnail URIs
         const isVideo = Boolean(
             (entry.mimeType && entry.mimeType.includes('video')) ||
-            (entry.filename && entry.filename.match(/\.(mp4|mov|m4v|3gp|webm)$/i)) ||
-            (entry.localUri && entry.localUri.match(/\.(mp4|mov|m4v|3gp|webm)$/i))
+            (entry.filename && entry.filename.match(/\.(mp4|mov|m4v|3gp|webm|mkv|avi)$/i)) ||
+            (entry.localUri && entry.localUri.match(/\.(mp4|mov|m4v|3gp|webm|mkv|avi)$/i))
         );
-        return isVideo ? null : (entry.localUri || null);
+        const isEncrypted = Boolean(entry.isEncrypted || (entry.localUri && entry.localUri.endsWith('.enc')));
+        if (isVideo || isEncrypted) {
+            return null;
+        }
+        return entry.localUri || null;
+    },
+
+    /**
+     * Lazily generate & cache a local JPEG thumbnail inside VAULT_DIR (.nomedia) for an encrypted photo.
+     * Runs 100% locally on Android with ZERO network requests.
+     */
+    async getOrCreateLocalThumbUri(mediaIdOrItem) {
+        if (!mediaIdOrItem || SecurityService.isDecoyMode()) return null;
+        const existingSync = this.getLocalThumbUri(mediaIdOrItem);
+        if (existingSync) return existingSync;
+
+        await this.init();
+        const entry = this._resolveEntry(mediaIdOrItem);
+        if (!entry || !entry.localUri) return null;
+
+        const isVideo = Boolean(
+            (entry.mimeType && entry.mimeType.includes('video')) ||
+            (entry.filename && entry.filename.match(/\.(mp4|mov|m4v|3gp|webm|mkv|avi)$/i))
+        );
+        if (isVideo) return null;
+
+        const key = String(entry.mediaId || (typeof mediaIdOrItem === 'object' ? mediaIdOrItem.id : mediaIdOrItem));
+        if (activeThumbBuilds.has(key)) {
+            return await activeThumbBuilds.get(key);
+        }
+
+        const buildPromise = (async () => {
+            try {
+                const thumbDest = `${VAULT_DIR}thumb_${key}.jpg`;
+                const existingThumbInfo = await FileSystemLegacy.getInfoAsync(thumbDest);
+                if (existingThumbInfo.exists && (!existingThumbInfo.size || existingThumbInfo.size >= 512)) {
+                    entry.localThumbUri = thumbDest;
+                    await this._persistIndex();
+                    return thumbDest;
+                }
+
+                // Decrypt encrypted photo locally (0 network calls)
+                const playableUri = await this.getPlayableLocalUri(entry.mediaId);
+                if (!playableUri) return null;
+
+                let createdThumbUri = null;
+                try {
+                    const manipulated = await ImageManipulator.manipulateAsync(
+                        playableUri,
+                        [{ resize: { width: 360 } }],
+                        { compress: 0.72, format: ImageManipulator.SaveFormat.JPEG }
+                    );
+                    if (manipulated && manipulated.uri) {
+                        await FileSystemLegacy.copyAsync({ from: manipulated.uri, to: thumbDest });
+                        try { await FileSystemLegacy.deleteAsync(manipulated.uri, { idempotent: true }); } catch (e) {}
+                        createdThumbUri = thumbDest;
+                    }
+                } catch (manipErr) {
+                    // Fallback: copy decrypted image directly as thumbnail
+                    await FileSystemLegacy.copyAsync({ from: playableUri, to: thumbDest });
+                    createdThumbUri = thumbDest;
+                }
+
+                if (createdThumbUri) {
+                    entry.localThumbUri = createdThumbUri;
+                    await this._persistIndex();
+                    return createdThumbUri;
+                }
+            } catch (err) {
+                console.warn('[LocalVaultService] Local thumb generation warning:', err?.message || err);
+            } finally {
+                activeThumbBuilds.delete(key);
+            }
+            return null;
+        })();
+
+        activeThumbBuilds.set(key, buildPromise);
+        return await buildPromise;
     },
 
     /**
@@ -544,7 +625,8 @@ export const LocalVaultService = {
                 });
             }
 
-            // Copy thumbnail into private vault sandbox if provided (for instant offline video grid display)
+            // Copy or generate lightweight local thumbnail into private vault sandbox (.nomedia)
+            // so grid scrolling is 0ms instant & 100% offline even when main file is encrypted .enc!
             let savedThumbUri = null;
             if (extraMeta.localThumbUri) {
                 try {
@@ -556,6 +638,22 @@ export const LocalVaultService = {
                     }
                 } catch (tErr) {
                     console.warn('[LocalVaultService] Thumbnail save warning:', tErr);
+                }
+            } else if (!isVideo && !extraMeta.alreadyEncrypted) {
+                try {
+                    const thumbDest = `${VAULT_DIR}thumb_${mediaId}.jpg`;
+                    const manipulated = await ImageManipulator.manipulateAsync(
+                        sourceUri,
+                        [{ resize: { width: 360 } }],
+                        { compress: 0.72, format: ImageManipulator.SaveFormat.JPEG }
+                    );
+                    if (manipulated && manipulated.uri) {
+                        await FileSystemLegacy.copyAsync({ from: manipulated.uri, to: thumbDest });
+                        try { await FileSystemLegacy.deleteAsync(manipulated.uri, { idempotent: true }); } catch (e) {}
+                        savedThumbUri = thumbDest;
+                    }
+                } catch (photoThumbErr) {
+                    // Non-fatal: will be lazily generated on first render if needed
                 }
             }
 
@@ -686,71 +784,148 @@ export const LocalVaultService = {
     },
 
     /**
-     * Background auto-cache: Download media from cloud when opened so next view is 0s instant.
+     * Unified download helper: downloads a single media item directly from Google Drive (Priority 1)
+     * or falls back to Laravel server API (Priority 2), saves permanently into private local vault,
+     * and generates a real local thumbnail (never caches server icon+filename placeholders!).
+     */
+    async _downloadItemToLocalVault(mediaItem) {
+        if (!mediaItem || !mediaItem.id) return false;
+        const idStr = String(mediaItem.id);
+        const isVideo = Boolean(
+            (mediaItem.mime_type && mediaItem.mime_type.includes('video')) ||
+            mediaItem.type === 'video' ||
+            (mediaItem.original_filename && mediaItem.original_filename.match(/\.(mp4|mov|m4v|3gp|webm|mkv|avi)$/i))
+        );
+        const ext = isVideo ? 'mp4' : ((mediaItem.original_filename && mediaItem.original_filename.includes('.')) ? mediaItem.original_filename.split('.').pop().toLowerCase() : 'jpg');
+        const filename = mediaItem.original_filename || mediaItem.title || `media_${idStr}.${ext}`;
+        const mimeType = mediaItem.mime_type || (isVideo ? 'video/mp4' : 'image/jpeg');
+        const driveId = mediaItem.drive_file_id || (idStr.length > 15 && !idStr.startsWith('local_') ? idStr : null);
+
+        // Priority 1: Direct download from Google Drive API (bypasses Laravel server 500 & placeholder bugs!)
+        if (driveId) {
+            try {
+                const { GoogleDriveDirectService } = require('./googleDriveDirectService');
+                const gToken = await GoogleDriveDirectService.getValidAccessToken();
+                if (gToken) {
+                    const tempPath = `${FileSystemLegacy.cacheDirectory}dl_gd_${idStr}_${Date.now()}`;
+                    let tempThumbPath = null;
+                    try {
+                        await GoogleDriveDirectService.downloadFileDirectly(driveId, tempPath);
+                        const dlInfo = await FileSystemLegacy.getInfoAsync(tempPath);
+                        if (dlInfo.exists && (!dlInfo.size || dlInfo.size >= 512)) {
+                            const isEncRemote = Boolean(
+                                mediaItem.is_encrypted ||
+                                (mediaItem.original_filename && mediaItem.original_filename.endsWith('.enc'))
+                            );
+
+                            // Extract real video thumbnail locally if video is plaintext, or download thumb_drive_id
+                            if (isVideo && mediaItem.thumb_drive_id) {
+                                try {
+                                    tempThumbPath = `${FileSystemLegacy.cacheDirectory}dl_gd_th_${idStr}.jpg`;
+                                    await GoogleDriveDirectService.downloadFileDirectly(mediaItem.thumb_drive_id, tempThumbPath);
+                                } catch (thErr) {
+                                    tempThumbPath = null;
+                                }
+                            } else if (isVideo && !isEncRemote) {
+                                try {
+                                    const VideoThumbnails = require('expo-video-thumbnails');
+                                    if (VideoThumbnails?.getThumbnailAsync) {
+                                        const th = await VideoThumbnails.getThumbnailAsync(tempPath, { time: 500, quality: 0.75 });
+                                        if (th?.uri) tempThumbPath = th.uri;
+                                    }
+                                } catch (vtErr) {}
+                            }
+
+                            const savedUri = await this.saveSyncedAsset(idStr, tempPath, filename, mimeType, {
+                                driveFileId: driveId,
+                                dbId: mediaItem.id,
+                                alreadyEncrypted: isEncRemote,
+                                albumName: mediaItem.album_name || (mediaItem.album && mediaItem.album.name) || null,
+                                localThumbUri: tempThumbPath,
+                                pendingBackup: false,
+                                itemData: mediaItem,
+                            });
+
+                            if (savedUri) {
+                                return true;
+                            }
+                        }
+                    } finally {
+                        try { await FileSystemLegacy.deleteAsync(tempPath, { idempotent: true }); } catch (e) {}
+                        if (tempThumbPath) {
+                            try { await FileSystemLegacy.deleteAsync(tempThumbPath, { idempotent: true }); } catch (e) {}
+                        }
+                    }
+                }
+            } catch (gdErr) {
+                console.warn(`[LocalVaultService] Direct Drive download fallback for ${idStr}:`, gdErr?.message || gdErr);
+            }
+        }
+
+        // Priority 2: Fallback to Laravel server stream/download URL
+        const rawFullUrl = mediaItem.download_url || mediaItem.stream_url;
+        if (!rawFullUrl) return false;
+
+        const fullDownloadUrl = MediaUrlHelper.resolve(rawFullUrl);
+        const token = MediaUrlHelper.getToken();
+        const tempSrvPath = `${FileSystemLegacy.cacheDirectory}dl_srv_${idStr}_${Date.now()}.${ext}`;
+        let tempSrvThumb = null;
+
+        try {
+            const res = await FileSystemLegacy.downloadAsync(fullDownloadUrl, tempSrvPath, {
+                headers: token ? { Authorization: `Bearer ${token}` } : {},
+            });
+            if (res.status === 200) {
+                const info = await FileSystemLegacy.getInfoAsync(tempSrvPath);
+                if (info.exists && (!info.size || info.size >= 512)) {
+                    if (isVideo) {
+                        try {
+                            const VideoThumbnails = require('expo-video-thumbnails');
+                            if (VideoThumbnails?.getThumbnailAsync) {
+                                const th = await VideoThumbnails.getThumbnailAsync(tempSrvPath, { time: 500, quality: 0.75 });
+                                if (th?.uri) tempSrvThumb = th.uri;
+                            }
+                        } catch (vtErr) {}
+                    }
+                    const savedUri = await this.saveSyncedAsset(idStr, tempSrvPath, filename, mimeType, {
+                        driveFileId: driveId,
+                        dbId: mediaItem.id,
+                        alreadyEncrypted: false,
+                        albumName: mediaItem.album_name || (mediaItem.album && mediaItem.album.name) || null,
+                        localThumbUri: tempSrvThumb,
+                        pendingBackup: false,
+                        itemData: mediaItem,
+                    });
+                    return Boolean(savedUri);
+                }
+            }
+        } catch (srvErr) {
+            console.warn(`[LocalVaultService] Server download failed for ${idStr}:`, srvErr?.message || srvErr);
+        } finally {
+            try { await FileSystemLegacy.deleteAsync(tempSrvPath, { idempotent: true }); } catch (e) {}
+            if (tempSrvThumb) {
+                try { await FileSystemLegacy.deleteAsync(tempSrvThumb, { idempotent: true }); } catch (e) {}
+            }
+        }
+
+        return false;
+    },
+
+    /**
+     * Background auto-cache: Download media directly from Google Drive / cloud so next view is 0s instant.
      */
     async cacheMediaFromCloud(mediaItem) {
         if (!mediaItem || !mediaItem.id || SecurityService.isDecoyMode()) return;
         const idStr = String(mediaItem.id);
 
-        // Already cached or download currently in-flight
-        if (localFilesMap.has(idStr) || activeDownloads.has(idStr)) {
+        if (this.hasLocalMedia(mediaItem) || activeDownloads.has(idStr)) {
             return;
         }
 
         activeDownloads.add(idStr);
-
         try {
             await this.init();
-
-            const isVideo = (mediaItem.mime_type && mediaItem.mime_type.includes('video')) || mediaItem.type === 'video';
-            const ext = isVideo ? 'mp4' : 'jpg';
-            const targetUri = `${VAULT_DIR}cloud_${idStr}_${Date.now()}.${ext}`;
-
-            const rawUrl = mediaItem.stream_url || mediaItem.download_url;
-            if (!rawUrl) {
-                activeDownloads.delete(idStr);
-                return;
-            }
-
-            const downloadUrl = MediaUrlHelper.resolve(rawUrl);
-            const token = MediaUrlHelper.getToken();
-
-            console.log(`[LocalVaultService] Starting background cache for media ${idStr}...`);
-
-            const downloadRes = await FileSystemLegacy.downloadAsync(downloadUrl, targetUri, {
-                headers: token ? { Authorization: `Bearer ${token}` } : {},
-            });
-
-            if (downloadRes.status === 200) {
-                const info = await FileSystemLegacy.getInfoAsync(targetUri);
-                if (!info.exists || (info.size !== undefined && info.size < 512)) {
-                    console.warn(`[LocalVaultService] Downloaded media ${idStr} is invalid or empty (${info.size} bytes). Discarding.`);
-                    try {
-                        await FileSystemLegacy.deleteAsync(targetUri, { idempotent: true });
-                    } catch (e) {}
-                    return;
-                }
-
-                const entry = {
-                    mediaId: idStr,
-                    localUri: targetUri,
-                    filename: mediaItem.original_filename || mediaItem.title || `media_${idStr}.${ext}`,
-                    size: info.size || 0,
-                    mimeType: mediaItem.mime_type || (isVideo ? 'video/mp4' : 'image/jpeg'),
-                    cachedAt: Date.now(),
-                    itemData: mediaItem,
-                };
-
-                localFilesMap.set(idStr, entry);
-                await this._persistIndex();
-                notifyListeners();
-                console.log(`[LocalVaultService] Background cache completed for media ${idStr} (${Math.round((info.size || 0) / 1024)} KB)`);
-            } else {
-                // Remove failed partial file
-                try {
-                    await FileSystemLegacy.deleteAsync(targetUri, { idempotent: true });
-                } catch (e) {}
-            }
+            await this._downloadItemToLocalVault(mediaItem);
         } catch (err) {
             console.warn(`[LocalVaultService] Background cache failed for media ${idStr}:`, err);
         } finally {
@@ -914,10 +1089,9 @@ export const LocalVaultService = {
 
             const token = MediaUrlHelper.getToken();
 
-            // Filter out items already cached
+            // Filter out items already cached in local vault (smart ID + drive_file_id check)
             const pending = targetItems.filter((it) => {
-                const idStr = String(it.id);
-                if (localFilesMap.has(idStr)) {
+                if (this.hasLocalMedia(it)) {
                     skipped++;
                     completed++;
                     return false;
@@ -971,54 +1145,9 @@ export const LocalVaultService = {
                     onProgress && onProgress(this._downloadProgress);
 
                     try {
-                        const rawFullUrl = it.download_url || it.stream_url;
-                        const rawThumbUrl = it.thumbnail_url;
-
-                        const fullDownloadUrl = MediaUrlHelper.resolve(rawFullUrl);
-                        const thumbDownloadUrl = rawThumbUrl ? MediaUrlHelper.resolve(rawThumbUrl) : null;
-
-                        const targetFullUri = `${VAULT_DIR}full_${idStr}.${ext}`;
-                        const targetThumbUri = `${VAULT_DIR}thumb_${idStr}.jpg`;
-
-                        // 1. Download thumbnail first for instant 60fps grid rendering
-                        if (thumbDownloadUrl) {
-                            try {
-                                await FileSystemLegacy.downloadAsync(thumbDownloadUrl, targetThumbUri, {
-                                    headers: token ? { Authorization: `Bearer ${token}` } : {},
-                                });
-                            } catch (thErr) {}
-                        }
-
-                        // 2. Download full original file
-                        if (fullDownloadUrl) {
-                            const res = await FileSystemLegacy.downloadAsync(fullDownloadUrl, targetFullUri, {
-                                headers: token ? { Authorization: `Bearer ${token}` } : {},
-                            });
-
-                            if (res.status === 200) {
-                                const info = await FileSystemLegacy.getInfoAsync(targetFullUri);
-                                const thumbInfo = await FileSystemLegacy.getInfoAsync(targetThumbUri);
-
-                                const entry = {
-                                    mediaId: idStr,
-                                    localUri: targetFullUri,
-                                    localThumbUri: thumbInfo.exists ? targetThumbUri : targetFullUri,
-                                    filename,
-                                    size: info.size || 0,
-                                    mimeType: it.mime_type || (isVideo ? 'video/mp4' : 'image/jpeg'),
-                                    cachedAt: Date.now(),
-                                    itemData: it,
-                                };
-
-                                localFilesMap.set(idStr, entry);
-
-                                // Periodic save every 5 items so progress is never lost
-                                if (localFilesMap.size % 5 === 0) {
-                                    this._persistIndex();
-                                }
-                            } else {
-                                failed++;
-                            }
+                        const ok = await this._downloadItemToLocalVault(it);
+                        if (!ok) {
+                            failed++;
                         }
                     } catch (itemErr) {
                         console.warn(`[LocalVaultService] Failed downloading ${idStr}:`, itemErr);

@@ -364,8 +364,8 @@ export default function App() {
                             )}
                             <View style={styles.privacyShieldContent}>
                                 <SFSymbol name="lock.fill" size={48} color="#0A84FF" />
-                                <Text style={styles.privacyShieldTitle}>Perpustakaan Pribadi</Text>
-                                <Text style={styles.privacyShieldSubtitle}>Dilindungi oleh Apple Vault</Text>
+                                <Text style={styles.privacyShieldTitle}>Brankas Pribadi</Text>
+                                <Text style={styles.privacyShieldSubtitle}>Dilindungi oleh Lumina Vault</Text>
                             </View>
                         </View>
                     )}

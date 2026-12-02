@@ -14,6 +14,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import { MediaUrlHelper } from '../services/mediaUrl';
 import { LocalVaultService } from '../services/localVaultService';
+import { GoogleDriveDirectService } from '../services/googleDriveDirectService';
+import * as FileSystemLegacy from 'expo-file-system/legacy';
 import SecureImage from './SecureImage';
 import SFSymbol from './SFSymbol';
 
@@ -43,7 +45,9 @@ export default function VideoPlayerView({
     const insets = passedInsets || contextInsets;
     const safeTop = Math.max(insets?.top || 0, Platform.OS === 'ios' ? 48 : 36);
     const topBarClearance = safeTop + 54;
-    const safeBottom = Math.max(insets?.bottom || 0, 16);
+    const safeBottom = Platform.OS === 'android'
+        ? Math.max(insets?.bottom || 0, 28) + 8
+        : Math.max(insets?.bottom || 0, 16);
     // Dock is hidden in video mode (handled by PhotoViewerModal).
     // Scrubber floats cleanly above the Android/iOS gesture bar / home navigation.
     const dockClearance = safeBottom + 16;
@@ -86,50 +90,117 @@ export default function VideoPlayerView({
         }
         return LocalVaultService.getLocalUri(item);
     });
+    const [resolvingLocal, setResolvingLocal] = useState(() => Boolean(item && !localPlayableUri));
     const usingLocalRef = useRef(Boolean(localPlayableUri));
 
     useEffect(() => {
         let isMounted = true;
         const checkLocal = async () => {
             if (!item) {
-                if (isMounted) setLocalPlayableUri(null);
+                if (isMounted) {
+                    setLocalPlayableUri(null);
+                    setResolvingLocal(false);
+                }
                 return;
+            }
+            if (isMounted) {
+                setLoadError(null);
+                setResolvingLocal(true);
             }
             try {
                 if (item?.localUri && !item.localUri.includes('.enc')) {
                     if (isMounted) {
                         setLocalPlayableUri(item.localUri);
                         usingLocalRef.current = true;
+                        setResolvingLocal(false);
                     }
                     return;
                 }
+                // 1. Try local encrypted vault first (100% offline, decrypts .enc to transient cache)
                 const playable = await LocalVaultService.getPlayableLocalUri(item);
+                if (playable) {
+                    if (isMounted) {
+                        setLocalPlayableUri(playable);
+                        usingLocalRef.current = true;
+                        setLoadError(null);
+                        setResolvingLocal(false);
+                    }
+                    return;
+                }
+
+                // 2. If not in local vault yet but has Google Drive ID & direct Drive token, pull directly from Drive
+                // (avoids Laravel server 500 stream errors!)
+                const driveId = item.drive_file_id || (String(item.id).length > 15 && !String(item.id).startsWith('local_') ? String(item.id) : null);
+                if (driveId) {
+                    try {
+                        const gToken = await GoogleDriveDirectService.getValidAccessToken();
+                        if (gToken) {
+                            const tempPath = `${FileSystemLegacy.cacheDirectory}vid_dl_${driveId}_${Date.now()}`;
+                            await GoogleDriveDirectService.downloadFileDirectly(driveId, tempPath);
+                            const isEncRemote = Boolean(item.is_encrypted || (item.original_filename && item.original_filename.endsWith('.enc')));
+                            await LocalVaultService.saveSyncedAsset(
+                                String(item.id),
+                                tempPath,
+                                item.original_filename || `video_${driveId}.mp4`,
+                                item.mime_type || 'video/mp4',
+                                {
+                                    driveFileId: driveId,
+                                    alreadyEncrypted: isEncRemote,
+                                    pendingBackup: false,
+                                    itemData: item,
+                                }
+                            );
+                            try { await FileSystemLegacy.deleteAsync(tempPath, { idempotent: true }); } catch (e) {}
+                            const pulledPlayable = await LocalVaultService.getPlayableLocalUri(item);
+                            if (pulledPlayable && isMounted) {
+                                setLocalPlayableUri(pulledPlayable);
+                                usingLocalRef.current = true;
+                                setLoadError(null);
+                                setResolvingLocal(false);
+                                return;
+                            }
+                        }
+                    } catch (driveErr) {
+                        console.warn('[VideoPlayerView] Direct Drive video pull fallback warning:', driveErr?.message || driveErr);
+                    }
+                }
+
                 if (isMounted) {
-                    setLocalPlayableUri(playable);
-                    usingLocalRef.current = Boolean(playable);
+                    setLocalPlayableUri(null);
+                    setResolvingLocal(false);
                 }
             } catch (e) {
-                if (isMounted) setLocalPlayableUri(null);
+                if (isMounted) {
+                    setLocalPlayableUri(null);
+                    setResolvingLocal(false);
+                }
             }
         };
         checkLocal();
         return () => { isMounted = false; };
     }, [item?.id, item?.localUri]);
 
-    // Resolve authenticated streaming URL with token
+    // Resolve authenticated streaming URL with token (only for server-backed numeric DB IDs)
     const streamUrl = useMemo(() => {
         if (!item) return null;
+        if (item.is_local_only || String(item.id).startsWith('local_')) {
+            return null;
+        }
         let raw = item.stream_url;
         // If stream_url contains an encrypted local path or is empty, fallback to API stream route
         if (!raw || raw.includes('.enc')) {
             raw = `/api/media/${item.id}/stream`;
         }
         return MediaUrlHelper.resolve(raw);
-    }, [item?.id, item?.stream_url]);
+    }, [item?.id, item?.stream_url, item?.is_local_only]);
 
     const token = MediaUrlHelper.getToken();
 
     const videoSource = useMemo(() => {
+        // CRITICAL: While resolving/decrypting local .enc video, return null so ExoPlayer
+        // NEVER prematurely hits the HTTP server (which caused HTTP 500 playback error!)
+        if (resolvingLocal) return null;
+
         // 1. Prioritize verified / decrypted local playable URI
         const targetUri = localPlayableUri || (item?.localUri && !item.localUri.includes('.enc') ? item.localUri : null) || streamUrl;
         if (!targetUri) return null;
@@ -142,14 +213,14 @@ export default function VideoPlayerView({
             headers: (!isLocal && token) ? { Authorization: `Bearer ${token}` } : {},
             contentType: 'progressive',
         };
-    }, [localPlayableUri, item?.localUri, streamUrl, token]);
+    }, [resolvingLocal, localPlayableUri, item?.localUri, streamUrl, token]);
 
     // Auto-cache to local vault in background when streaming from cloud
     useEffect(() => {
-        if (!localPlayableUri && item && isVisible) {
+        if (!resolvingLocal && !localPlayableUri && item && isVisible && streamUrl) {
             LocalVaultService.cacheMediaFromCloud(item);
         }
-    }, [localPlayableUri, item, isVisible]);
+    }, [resolvingLocal, localPlayableUri, item, isVisible, streamUrl]);
 
     // Initialize expo-video player with smooth loop, autoplay and 0.25s time update interval
     const player = useVideoPlayer(videoSource, (p) => {

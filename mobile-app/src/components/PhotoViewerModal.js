@@ -678,7 +678,7 @@ export default function PhotoViewerModal({
 
                 {/* Bottom Section (Filmstrip + Dock) */}
                 {chromeVisible && !isCurrentVideo && (
-                    <View style={[styles.bottomSection, { paddingBottom: Math.max(insets.bottom, 12) + 8 }]}>
+                    <View style={[styles.bottomSection, { paddingBottom: Platform.OS === 'android' ? Math.max(insets.bottom, 28) + 10 : Math.max(insets.bottom, 12) + 8 }]}>
                         {items && items.length > 1 && !isCurrentVideo && (
                             filmstripMinimized ? (
                                 <TouchableOpacity

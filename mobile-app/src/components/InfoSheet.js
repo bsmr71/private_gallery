@@ -1,10 +1,13 @@
 import React from 'react';
-import { View, Text, StyleSheet, Modal, TouchableOpacity, ScrollView } from 'react-native';
+import { View, Text, StyleSheet, Modal, TouchableOpacity, ScrollView, Platform } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { THEME } from '../constants/theme';
 import SFSymbol from './SFSymbol';
 
 export default function InfoSheet({ visible, item, onClose, onRename }) {
+    const insets = useSafeAreaInsets();
     if (!item) return null;
+    const safeBottom = Platform.OS === 'android' ? Math.max(insets.bottom, 28) + 12 : Math.max(insets.bottom, 20) + 10;
 
     return (
         <Modal
@@ -19,7 +22,7 @@ export default function InfoSheet({ visible, item, onClose, onRename }) {
                 onPress={onClose}
             >
                 <TouchableOpacity
-                    style={styles.sheetContainer}
+                    style={[styles.sheetContainer, { paddingBottom: safeBottom }]}
                     activeOpacity={1}
                     onPress={(e) => e.stopPropagation()}
                 >
@@ -83,9 +86,9 @@ export default function InfoSheet({ visible, item, onClose, onRename }) {
                         <View style={styles.securityCard}>
                             <SFSymbol name="lock.fill" size={22} color="#30D158" style={{ marginRight: 12, marginTop: 2 }} />
                             <View style={styles.securityTextWrap}>
-                                <Text style={styles.securityTitle}>Google Drive Cloud Storage</Text>
+                                <Text style={styles.securityTitle}>Brankas Lokal + Backup Google Drive</Text>
                                 <Text style={styles.securityDesc}>
-                                    Terenkripsi AES-256-CBC End-to-End dengan Private Encryption Key server.
+                                    Terenkripsi AES-256-GCM di brankas privat Lumina &amp; dicadangkan ke Google Drive.
                                 </Text>
                             </View>
                         </View>

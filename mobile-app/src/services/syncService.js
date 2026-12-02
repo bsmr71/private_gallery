@@ -706,7 +706,8 @@ export const SyncService = {
      * Automatically downloads any files in Google Drive that are not yet present locally on Android,
      * so everything in Google Drive is also available offline on the phone.
      */
-    async pullMissingFromDrive() {
+    async pullMissingFromDrive(options = {}) {
+        const { silent = false } = options;
         let token = null;
         try {
             token = await GoogleDriveDirectService.getValidAccessToken();
@@ -717,13 +718,17 @@ export const SyncService = {
         }
 
         let pulledCount = 0;
+        let didNotifySyncing = false;
 
         try {
-            notifySync({
-                isSyncing: true,
-                percentage: 88,
-                currentFilename: 'Memeriksa file baru di Google Drive...',
-            });
+            if (!silent) {
+                didNotifySyncing = true;
+                notifySync({
+                    isSyncing: true,
+                    percentage: 88,
+                    currentFilename: 'Memeriksa file baru di Google Drive...',
+                });
+            }
 
             const driveFiles = await GoogleDriveDirectService.listVaultFilesRecursive();
             if (!driveFiles || driveFiles.length === 0) {
@@ -749,10 +754,16 @@ export const SyncService = {
 
             const toDownload = [];
 
-            // 1. Parse .meta manifests to find missing vault files
+            // 1. Parse .meta manifests to find missing vault files (skip already-local .enc files without downloading .meta!)
             for (const mf of metaFiles) {
                 if (isSyncAborted) break;
                 const base = mf.name.slice(0, -5);
+                const pairedEnc = encByBase.get(base);
+                if (pairedEnc && (await LocalVaultService.hasDriveFile(pairedEnc.id))) {
+                    handledDriveIds.add(String(pairedEnc.id));
+                    continue;
+                }
+
                 try {
                     const rawMeta = await GoogleDriveDirectService.downloadTextDirectly(mf.id);
                     if (!rawMeta) continue;
@@ -770,7 +781,7 @@ export const SyncService = {
 
                     if (!meta || typeof meta !== 'object') continue;
 
-                    const mediaDriveId = meta.media_file_id || (encByBase.get(base) && encByBase.get(base).id);
+                    const mediaDriveId = meta.media_file_id || (pairedEnc && pairedEnc.id);
                     if (!mediaDriveId) continue;
 
                     handledDriveIds.add(String(mediaDriveId));
@@ -784,7 +795,7 @@ export const SyncService = {
                             originalFilename: meta.original_filename || `${base}.${meta.type === 'video' ? 'mp4' : 'jpg'}`,
                             mimeType: meta.mime_type || (meta.type === 'video' ? 'video/mp4' : 'image/jpeg'),
                             albumName: meta.album_name || mf.folderName || null,
-                            isEncrypted: Boolean(meta.is_encrypted || encByBase.has(base)),
+                            isEncrypted: Boolean(meta.is_encrypted || pairedEnc),
                             manifest: meta,
                         });
                     }
@@ -843,9 +854,12 @@ export const SyncService = {
                 let tempThumbUri = null;
 
                 try {
+                    didNotifySyncing = true;
                     notifySync({
                         isSyncing: true,
-                        percentage: 88 + Math.round(((i + 1) / toDownload.length) * 11),
+                        current: i + 1,
+                        total: toDownload.length,
+                        percentage: Math.round(((i + 1) / toDownload.length) * 100),
                         currentFilename: `Mengunduh dari Drive (${i + 1}/${toDownload.length}): ${item.originalFilename}`,
                     });
 
@@ -887,6 +901,18 @@ export const SyncService = {
             }
         } catch (err) {
             console.warn('[SyncService] Phase 3 pullMissingFromDrive warning:', err?.message || err);
+        } finally {
+            // CRITICAL: Always reset isSyncing=false when pullMissingFromDrive ran standalone
+            // (outside syncAssets) so the UI NEVER gets stuck at 88% (0 dari 0)!
+            if (didNotifySyncing && !isGlobalSyncRunning) {
+                notifySync({
+                    isSyncing: false,
+                    percentage: 100,
+                    currentFilename: pulledCount > 0 ? `Selesai mengunduh ${pulledCount} berkas dari Drive` : '',
+                    successCount: pulledCount,
+                    failCount: 0,
+                });
+            }
         }
 
         return { pulledCount };
@@ -933,8 +959,8 @@ export const SyncService = {
                 return result;
             }
 
-            // Even with no new local files, quietly pull any new files added to Google Drive (2-way sync)
-            const pullRes = await this.pullMissingFromDrive();
+            // Even with no new local files, silently check & pull any new files added to Google Drive
+            const pullRes = await this.pullMissingFromDrive({ silent: true });
             if (pullRes.pulledCount > 0) {
                 onComplete && onComplete({
                     successCount: 0,

@@ -14,6 +14,7 @@ import {
     Dimensions,
 } from 'react-native';
 import { BlurView } from 'expo-blur';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { THEME } from '../constants/theme';
 import { ApiService } from '../services/api';
 import SecureImage from './SecureImage';
@@ -27,6 +28,8 @@ export default function AlbumPickerModal({
     onClose,
     onSuccess,
 }) {
+    const insets = useSafeAreaInsets();
+    const safeBottom = Platform.OS === 'android' ? Math.max(insets.bottom, 28) + 12 : Math.max(insets.bottom, 16) + 8;
     const [mode, setMode] = useState('move'); // 'move' or 'copy'
     const [albums, setAlbums] = useState([]);
     const [loading, setLoading] = useState(true);
@@ -279,7 +282,7 @@ export default function AlbumPickerModal({
                             data={albums}
                             keyExtractor={(item) => String(item.id)}
                             style={styles.list}
-                            contentContainerStyle={styles.listContent}
+                            contentContainerStyle={[styles.listContent, { paddingBottom: safeBottom + 16 }]}
                             ListHeaderComponent={
                                 mode === 'move' ? (
                                     <TouchableOpacity

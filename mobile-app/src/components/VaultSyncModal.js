@@ -300,7 +300,7 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                         style={[
                             styles.sheet,
                             {
-                                paddingBottom: Math.max(insets.bottom, 20) + 12,
+                                paddingBottom: Platform.OS === 'android' ? Math.max(insets.bottom, 28) + 16 : Math.max(insets.bottom, 20) + 12,
                                 transform: [{ translateY: panY }],
                             },
                         ]}
@@ -336,7 +336,7 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                         <ScrollView
                             style={styles.body}
                             showsVerticalScrollIndicator={false}
-                            contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 20) + 36 }}
+                            contentContainerStyle={{ paddingBottom: Platform.OS === 'android' ? Math.max(insets.bottom, 28) + 44 : Math.max(insets.bottom, 20) + 36 }}
                         >
                             {/* 1 Designated Folder Selector Card */}
                             <View style={styles.card}>

@@ -13,7 +13,7 @@ import {
     Platform,
     Animated,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Path, Polyline, Line, Rect } from 'react-native-svg';
 import * as VideoThumbnails from 'expo-video-thumbnails';
 import { THEME } from '../constants/theme';
@@ -689,7 +689,7 @@ const styles = StyleSheet.create({
     scrollContent: {
         paddingHorizontal: 16,
         paddingTop: 20,
-        paddingBottom: 40,
+        paddingBottom: Platform.OS === 'android' ? 76 : 48,
     },
     // Album Selection
     albumSection: {

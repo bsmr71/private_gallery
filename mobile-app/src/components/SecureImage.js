@@ -21,13 +21,57 @@ export default function SecureImage({
     const [loading, setLoading] = useState(true);
     const [useCloudFallback, setUseCloudFallback] = useState(false);
     const [useThumbnailFallback, setUseThumbnailFallback] = useState(false);
+    const [decryptedLocalUri, setDecryptedLocalUri] = useState(null);
+
+    // Check synchronous local file in private vault for 0ms instant loading
+    let syncLocalUri = null;
+    if (mediaId && !useCloudFallback) {
+        if (preferFullResolution) {
+            syncLocalUri = LocalVaultService.getLocalUri(mediaId) || LocalVaultService.getLocalThumbUri(mediaId);
+        } else {
+            syncLocalUri = LocalVaultService.getLocalThumbUri(mediaId) || LocalVaultService.getLocalUri(mediaId);
+        }
+    } else if (rawUri && rawUri.startsWith('file://') && !rawUri.endsWith('.enc') && !useCloudFallback) {
+        syncLocalUri = rawUri;
+    }
+
+    const hasEncryptedLocalVault = Boolean(
+        mediaId && !syncLocalUri && !useCloudFallback && LocalVaultService.hasLocalMedia(mediaId)
+    );
 
     // Reset fallback state when source or mediaId changes
     useEffect(() => {
         setUseCloudFallback(false);
         setUseThumbnailFallback(false);
-        setLoading(true);
+        setDecryptedLocalUri(null);
+        setLoading(!syncLocalUri);
     }, [mediaId, rawUri]);
+
+    // If item exists in Local Vault as encrypted .enc without cached thumb yet,
+    // decrypt/build local thumbnail strictly from local disk (0 network requests!)
+    useEffect(() => {
+        let isMounted = true;
+        if (!hasEncryptedLocalVault) return;
+
+        const resolveEncryptedLocal = async () => {
+            try {
+                const uri = preferFullResolution
+                    ? await LocalVaultService.getPlayableLocalUri(mediaId)
+                    : await LocalVaultService.getOrCreateLocalThumbUri(mediaId);
+                if (isMounted && uri) {
+                    setDecryptedLocalUri(uri);
+                    setLoading(false);
+                } else if (isMounted) {
+                    setUseCloudFallback(true);
+                }
+            } catch (e) {
+                if (isMounted) setUseCloudFallback(true);
+            }
+        };
+
+        resolveEncryptedLocal();
+        return () => { isMounted = false; };
+    }, [hasEncryptedLocalVault, mediaId, preferFullResolution]);
 
     useEffect(() => {
         if (!token) {
@@ -40,17 +84,7 @@ export default function SecureImage({
         }
     }, [token]);
 
-    // Check if local file exists in private local sandbox vault for 0ms instant loading
-    let localUri = null;
-    if (mediaId && !useCloudFallback) {
-        if (preferFullResolution) {
-            localUri = LocalVaultService.getLocalUri(mediaId) || LocalVaultService.getLocalThumbUri(mediaId);
-        } else {
-            localUri = LocalVaultService.getLocalThumbUri(mediaId) || LocalVaultService.getLocalUri(mediaId);
-        }
-    } else if (rawUri && rawUri.startsWith('file://') && !useCloudFallback) {
-        localUri = rawUri;
-    }
+    const localUri = syncLocalUri || decryptedLocalUri;
 
     let resolvedUri = null;
     if (useThumbnailFallback && fallbackSource) {
@@ -58,7 +92,7 @@ export default function SecureImage({
         resolvedUri = MediaUrlHelper.resolve(thumbRaw, token);
     } else if (localUri) {
         resolvedUri = localUri;
-    } else {
+    } else if (!hasEncryptedLocalVault) {
         resolvedUri = MediaUrlHelper.resolve(rawUri, token);
     }
 
@@ -108,17 +142,14 @@ export default function SecureImage({
                 placeholderContentFit={resizeMode === 'contain' ? 'contain' : 'cover'}
                 style={StyleSheet.absoluteFill}
                 contentFit={resizeMode === 'contain' ? 'contain' : 'cover'}
-                transition={150}
+                transition={localUri ? 0 : 120}
                 cachePolicy="memory-disk"
                 onLoadEnd={() => setLoading(false)}
                 onError={(e) => {
                     console.warn('[SecureImage error]', targetUri, e?.error);
                     if (localUri && !useCloudFallback) {
-                        // Local file corrupted or missing: auto-delete entry and fall back to cloud URL
-                        if (mediaId) {
-                            LocalVaultService.deleteLocalMedia(mediaId).catch(() => {});
-                        }
-                        console.log('[SecureImage] Local file failed, falling back to cloud streaming URL...');
+                        // Never delete encrypted local vault entries on transient render error!
+                        console.log('[SecureImage] Local render failed, falling back to cloud URL...');
                         setUseCloudFallback(true);
                         return;
                     }

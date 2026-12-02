@@ -48,11 +48,11 @@ export default function LibraryScreen({ route, navigation }) {
     const isDecoy = useDecoyMode();
     const isLocked = useAppLocked();
     const [mediaItems, setMediaItems] = useState([]);
-    const [loading, setLoading] = useState(true);
+    const [loading, setLoading] = useState(false);
     const [refreshing, setRefreshing] = useState(false);
     const [localVaultVer, setLocalVaultVer] = useState(0);
     const [page, setPage] = useState(1);
-    const [hasMore, setHasMore] = useState(true);
+    const [hasMore, setHasMore] = useState(false);
     const [stats, setStats] = useState(null);
     const [isOfflineMode, setIsOfflineMode] = useState(false);
 
@@ -92,6 +92,54 @@ export default function LibraryScreen({ route, navigation }) {
     // Local Offline Vault Sync Modal state
     const [offlineSyncModalVisible, setOfflineSyncModalVisible] = useState(false);
     const [offlineAutoSync, setOfflineAutoSync] = useState(null);
+    const [downloadAllState, setDownloadAllState] = useState({
+        isRunning: false,
+        current: 0,
+        total: 0,
+        percentage: 0,
+        activeFilename: '',
+    });
+
+    const handleOneTapDownloadAll = useCallback(() => {
+        if (LocalVaultService.isDownloadAllRunning()) {
+            LocalVaultService.cancelDownloadAll();
+            setDownloadAllState((prev) => ({ ...prev, isRunning: false }));
+            return;
+        }
+        setDownloadAllState({
+            isRunning: true,
+            current: 0,
+            total: mediaItems.length,
+            percentage: 0,
+            activeFilename: 'Menyiapkan unduhan dari Google Drive...',
+        });
+        LocalVaultService.downloadAllToLocal({
+            albumId: activeAlbum?.id || null,
+            onProgress: (prog) => {
+                setDownloadAllState({
+                    isRunning: true,
+                    current: prog.current || 0,
+                    total: prog.total || 0,
+                    percentage: prog.percentage || 0,
+                    activeFilename: prog.activeFilename || '',
+                });
+            },
+            onComplete: (res) => {
+                setDownloadAllState({ isRunning: false, current: 0, total: 0, percentage: 100, activeFilename: '' });
+                setLocalVaultVer((v) => v + 1);
+                if (!res?.cancelled) {
+                    Alert.alert(
+                        'Unduhan Selesai ⚡',
+                        `${res?.successCount || 0} berkas baru tersimpan lokal di HP (${res?.skippedCount || 0} sudah ada sebelumnya). Sekarang 100% bisa dibuka offline tanpa loading!`
+                    );
+                }
+            },
+            onError: (err) => {
+                setDownloadAllState({ isRunning: false, current: 0, total: 0, percentage: 0, activeFilename: '' });
+                Alert.alert('Gagal Mengunduh', err?.message || 'Periksa koneksi internet / akun Google Drive Anda.');
+            },
+        });
+    }, [activeAlbum?.id, mediaItems.length]);
 
     // Real-time Sync Progress for Home Screen
     const [syncState, setSyncState] = useState(SyncService.getCurrentProgress ? SyncService.getCurrentProgress() : {
@@ -166,7 +214,7 @@ export default function LibraryScreen({ route, navigation }) {
 
     const isFetchingRef = useRef(false);
     const pageRef = useRef(1);
-    const hasMoreRef = useRef(true);
+    const hasMoreRef = useRef(false);
 
     const fetchMedia = useCallback(async (pageNum = 1, isRefresh = false, overrideAlbumId = undefined) => {
         if (isFetchingRef.current) return;
@@ -175,7 +223,13 @@ export default function LibraryScreen({ route, navigation }) {
         const albumToUse = overrideAlbumId !== undefined ? overrideAlbumId : activeAlbumRef.current?.id;
 
         try {
-            if (pageNum === 1 && !isRefresh) setLoading(true);
+            // Local-First: NEVER flash full-screen loading spinner if local items are already shown!
+            if (pageNum === 1 && !isRefresh) {
+                setMediaItems((curr) => {
+                    if (curr.length === 0) setLoading(true);
+                    return curr;
+                });
+            }
             const params = { page: pageNum, per_page: 60 };
             if (albumToUse) {
                 params.album_id = albumToUse;
@@ -185,7 +239,18 @@ export default function LibraryScreen({ route, navigation }) {
             if (res && res.success && Array.isArray(res.data)) {
                 setIsOfflineMode(false);
                 if (pageNum === 1) {
-                    setMediaItems(res.data);
+                    // Preserve any local-only / pending-backup items alongside server items
+                    setMediaItems((prev) => {
+                        const remoteIds = new Set(res.data.map((it) => String(it.id)));
+                        const remoteDriveIds = new Set(res.data.map((it) => it.drive_file_id).filter(Boolean).map(String));
+                        const localOnly = prev.filter(
+                            (it) =>
+                                (it.is_local_only || it.pending_backup) &&
+                                !remoteIds.has(String(it.id)) &&
+                                (!it.drive_file_id || !remoteDriveIds.has(String(it.drive_file_id)))
+                        );
+                        return [...localOnly, ...res.data];
+                    });
                     LocalVaultService.saveOfflineCatalog(res.data, res.stats).catch(() => {});
                     LocalVaultService.autoSyncGalleryToLocal(res.data);
                 } else {
@@ -328,28 +393,49 @@ export default function LibraryScreen({ route, navigation }) {
     }, [route?.params?.albumId, route?.params?.albumName, route?.params?.filterType, route?.params?.clearAlbum, fetchMedia]);
 
     useEffect(() => {
-        // 1. Immediately load local offline catalog (< 50ms) so user sees items without delay
-        LocalVaultService.getOfflineMediaCatalog({
-            albumId: activeAlbumRef.current?.id,
-            filterTab,
-        }).then((cachedItems) => {
-            if (cachedItems && cachedItems.length > 0) {
-                setMediaItems((prev) => (prev.length === 0 ? cachedItems : prev));
-                setLoading(false);
+        let isMounted = true;
+
+        // 1. Local-First: Load entire local offline catalog immediately (< 30ms) with ZERO loading spinner
+        LocalVaultService.init().then(async () => {
+            try {
+                const cachedItems = await LocalVaultService.getOfflineMediaCatalog({
+                    albumId: activeAlbumRef.current?.id,
+                    filterTab,
+                });
+                if (isMounted && cachedItems && cachedItems.length > 0) {
+                    setMediaItems(cachedItems);
+                    setLoading(false);
+                    setHasMore(false);
+                    hasMoreRef.current = false;
+                }
+                const cachedStats = await LocalVaultService.getOfflineStats();
+                if (isMounted && cachedStats) {
+                    setStats((prev) => prev || cachedStats);
+                }
+            } catch (e) {}
+
+            // 2. Silently refresh from network in background (isRefresh=true prevents loading spinner!)
+            if (isMounted) {
+                fetchMedia(1, true);
+                runAutoSync();
             }
-        }).catch(() => {});
-
-        LocalVaultService.getOfflineStats().then((cachedStats) => {
-            if (cachedStats) setStats((prev) => prev || cachedStats);
-        }).catch(() => {});
-
-        // 2. Fetch fresh data from network in background
-        fetchMedia(1);
-        runAutoSync();
-        LocalVaultService.init();
+        });
 
         const unsubVault = LocalVaultService.subscribe(() => {
             setLocalVaultVer((v) => v + 1);
+            // Reload local catalog immediately when new encrypted items are added locally
+            LocalVaultService.getOfflineMediaCatalog({
+                albumId: activeAlbumRef.current?.id,
+                filterTab,
+            }).then((localItems) => {
+                if (isMounted && localItems && localItems.length > 0) {
+                    setMediaItems((prev) => {
+                        const existingIds = new Set(prev.map((it) => String(it.id)));
+                        const newLocals = localItems.filter((it) => !existingIds.has(String(it.id)));
+                        return newLocals.length > 0 ? [...newLocals, ...prev] : prev;
+                    });
+                }
+            }).catch(() => {});
         });
         const unsubAutoSync = LocalVaultService.subscribeAutoSync((status) => {
             setOfflineAutoSync(status);
@@ -868,6 +954,42 @@ export default function LibraryScreen({ route, navigation }) {
                         );
                     })}
                 </View>
+
+                {/* Prominent One-Tap "Unduh Semua ke HP" Banner when any media is not yet stored locally */}
+                {!isDecoy && (() => {
+                    const notLocalCount = displayedItems.filter((it) => !LocalVaultService.hasLocalMedia(it)).length;
+                    if (!downloadAllState.isRunning && notLocalCount === 0) return null;
+                    return (
+                        <TouchableOpacity
+                            style={styles.downloadAllBanner}
+                            onPress={handleOneTapDownloadAll}
+                            activeOpacity={0.75}
+                        >
+                            <View style={styles.downloadAllLeft}>
+                                {downloadAllState.isRunning ? (
+                                    <ActivityIndicator size="small" color="#30D158" style={{ marginRight: 8 }} />
+                                ) : (
+                                    <SFSymbol name="arrow.down.circle" size={16} color="#0A84FF" style={{ marginRight: 8 }} />
+                                )}
+                                <View style={{ flex: 1 }}>
+                                    <Text style={styles.downloadAllTitle} numberOfLines={1}>
+                                        {downloadAllState.isRunning
+                                            ? `Mengunduh ke HP (${downloadAllState.current}/${downloadAllState.total}) • ${downloadAllState.percentage}%`
+                                            : `Unduh Semua ke HP (${notLocalCount} belum lokal)`}
+                                    </Text>
+                                    {downloadAllState.isRunning && downloadAllState.activeFilename ? (
+                                        <Text style={styles.downloadAllSub} numberOfLines={1}>
+                                            {downloadAllState.activeFilename}
+                                        </Text>
+                                    ) : null}
+                                </View>
+                            </View>
+                            <Text style={[styles.downloadAllAction, downloadAllState.isRunning && { color: '#FF453A' }]}>
+                                {downloadAllState.isRunning ? 'Batal' : 'Unduh'}
+                            </Text>
+                        </TouchableOpacity>
+                    );
+                })()}
             </View>
 
             {/* Photo Grid */}
@@ -1455,6 +1577,39 @@ const styles = StyleSheet.create({
     segmentedLabelActive: {
         color: '#ffffff',
         fontWeight: '600',
+    },
+    downloadAllBanner: {
+        marginTop: 8,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        backgroundColor: 'rgba(10, 132, 255, 0.14)',
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: 'rgba(10, 132, 255, 0.35)',
+        borderRadius: 12,
+        paddingHorizontal: 12,
+        paddingVertical: 9,
+    },
+    downloadAllLeft: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        flex: 1,
+        marginRight: 10,
+    },
+    downloadAllTitle: {
+        color: '#ffffff',
+        fontSize: 12.5,
+        fontWeight: '600',
+    },
+    downloadAllSub: {
+        color: '#8E8E93',
+        fontSize: 11,
+        marginTop: 1,
+    },
+    downloadAllAction: {
+        color: '#0A84FF',
+        fontSize: 12.5,
+        fontWeight: '700',
     },
     listContent: {
         paddingBottom: 140,

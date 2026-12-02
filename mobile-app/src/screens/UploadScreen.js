@@ -18,6 +18,7 @@ import { ApiService } from '../services/api';
 import { ChunkUploadService } from '../services/chunkUploadService';
 import { ImageWebpService } from '../services/imageWebpService';
 import { GoogleDriveDirectService } from '../services/googleDriveDirectService';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -103,6 +104,8 @@ function TrashIcon({ size = 16, color = '#FF453A' }) {
 }
 
 export default function UploadScreen({ navigation }) {
+    const insets = useSafeAreaInsets();
+    const isAndroid = Platform.OS === 'android';
     const [albums, setAlbums] = useState([]);
     const [selectedAlbumId, setSelectedAlbumId] = useState('');
     const [albumDropdownOpen, setAlbumDropdownOpen] = useState(false);
@@ -312,19 +315,22 @@ export default function UploadScreen({ navigation }) {
     };
 
     return (
-        <SafeAreaView style={styles.safeArea}>
+        <View style={styles.safeArea}>
             <View style={styles.container}>
-                {/* Header: Exact replica of Web Admin page-header */}
-                <View style={styles.pageHeader}>
-                    <Text style={styles.pageTitle}>Upload Media</Text>
+                {/* Header */}
+                <View style={[styles.pageHeader, { paddingTop: Math.max(insets.top, isAndroid ? 36 : 48) }]}>
+                    <Text style={styles.pageTitle}>Unggah Media</Text>
                     <Text style={styles.pageSubtitle}>
-                        Drag & drop or click to upload images and videos
+                        Pilih foto atau video untuk dienkripsi &amp; disimpan ke Google Drive
                     </Text>
                 </View>
 
                 <ScrollView
                     style={styles.scrollArea}
-                    contentContainerStyle={styles.scrollContent}
+                    contentContainerStyle={[
+                        styles.scrollContent,
+                        { paddingBottom: (isAndroid ? Math.max(insets.bottom, 28) + 8 : Math.max(insets.bottom, 12)) + 110 },
+                    ]}
                     keyboardShouldPersistTaps="handled"
                 >
                     {/* 1. Album Selection (Matches Web .form-group / select#upload-album) */}
@@ -560,7 +566,7 @@ export default function UploadScreen({ navigation }) {
                     </View>
                 </ScrollView>
             </View>
-        </SafeAreaView>
+        </View>
     );
 }
 

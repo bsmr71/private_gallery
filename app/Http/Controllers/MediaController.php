@@ -954,35 +954,27 @@ class MediaController extends Controller
      */
     private function placeholderResponse(Media $media): Response|BinaryFileResponse
     {
-        $thumbPath = $this->cacheService->getThumbPath($media);
-        if (file_exists($thumbPath) && filesize($thumbPath) > 0) {
-            return response()->file($thumbPath, [
-                'Content-Type' => 'image/jpeg',
-                'Cache-Control' => 'public, max-age=86400',
-            ]);
-        }
-
-        $dir = dirname($thumbPath);
-        if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
-        }
+        // Never overwrite real thumbnail cache ($thumbPath) with a placeholder image!
+        // Render into a transient temp file with no-store so real thumbnails regenerate once Drive succeeds.
+        $tempPath = @tempnam(sys_get_temp_dir(), 'ph_') . '.jpg';
 
         $isVideo = $media->isVideo();
         $ext = strtoupper(pathinfo($media->original_filename ?: ($isVideo ? 'MP4' : 'JPG'), PATHINFO_EXTENSION) ?: ($isVideo ? 'MP4' : 'JPG'));
 
         if ($isVideo) {
-            $this->createVideoPlaceholderGd($thumbPath, $media->title ?: 'Video', $ext);
+            $this->createVideoPlaceholderGd($tempPath, $media->title ?: 'Video', $ext);
         } else {
-            $this->createImagePlaceholderGd($thumbPath, $media->title ?: 'Foto', $ext);
+            $this->createImagePlaceholderGd($tempPath, $media->title ?: 'Foto', $ext);
         }
 
-        if (file_exists($thumbPath) && filesize($thumbPath) > 0) {
-            return response()->file($thumbPath, [
+        if (file_exists($tempPath) && filesize($tempPath) > 0) {
+            return response()->file($tempPath, [
                 'Content-Type' => 'image/jpeg',
-                'Cache-Control' => 'public, max-age=86400',
-            ]);
+                'Cache-Control' => 'no-store, no-cache, must-revalidate',
+            ])->deleteFileAfterSend(true);
         }
 
+        @unlink($tempPath);
         return response('', 404);
     }
 
