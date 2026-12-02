@@ -1124,11 +1124,29 @@ export default function LibraryScreen({ route, navigation }) {
                             </Text>
                             <Text style={styles.emptyDesc}>
                                 {isOfflineMode
-                                    ? 'Belum ada foto atau video yang diunduh ke cache aplikasi ini. Hubungkan internet untuk menyinkronkan berkas.'
+                                    ? 'Belum ada foto atau video yang diunduh ke HP, atau akun Google Drive belum terhubung.'
                                     : (activeAlbum
-                                        ? `Belum ada foto atau video di dalam album "${activeAlbum.name}". Ketuk tombol ＋ untuk mengunggah berkas ke album ini.`
-                                        : 'Ketuk tombol ＋ di kanan atas untuk mengunggah foto atau video.')}
+                                        ? 'Album ini belum berisi foto atau video.'
+                                        : 'Belum ada foto yang terbaca dari Google Drive.')}
                             </Text>
+                            <Text style={{ color: '#FF9F0A', fontSize: 11, textAlign: 'center', marginTop: 10, paddingHorizontal: 16 }}>
+                                Info Drive: {GoogleDriveDirectService.getLastDiagnostic()}
+                            </Text>
+                            <TouchableOpacity
+                                style={{
+                                    marginTop: 16,
+                                    backgroundColor: '#0A84FF',
+                                    paddingHorizontal: 20,
+                                    paddingVertical: 10,
+                                    borderRadius: 20,
+                                }}
+                                onPress={() => fetchMedia(1, true)}
+                                activeOpacity={0.8}
+                            >
+                                <Text style={{ color: '#ffffff', fontSize: 13, fontWeight: '600' }}>
+                                    Muat Ulang dari Google Drive
+                                </Text>
+                            </TouchableOpacity>
                         </View>
                     }
                 />

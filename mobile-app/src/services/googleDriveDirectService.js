@@ -18,8 +18,13 @@ const GDRIVE_KEYS = {
 };
 
 const DEFAULT_FOLDER_NAME = 'MediaGalleryEncrypted';
+let _lastDiagnostic = 'Belum diperiksa';
 
 export const GoogleDriveDirectService = {
+    getLastDiagnostic() {
+        return _lastDiagnostic;
+    },
+
     /**
      * One-time credential bootstrap: if Refresh Token & Master Folder ID are already stored locally,
      * NEVER calls the Laravel server again — refreshes directly with Google OAuth 2.0 forever!
@@ -28,7 +33,8 @@ export const GoogleDriveDirectService = {
         try {
             const existingRefresh = await AsyncStorage.getItem(GDRIVE_KEYS.REFRESH_TOKEN);
             const existingMasterFolder = await AsyncStorage.getItem(GDRIVE_KEYS.MASTER_FOLDER_ID);
-            if (!force && existingRefresh && existingMasterFolder) {
+            const existingToken = await AsyncStorage.getItem(GDRIVE_KEYS.ACCESS_TOKEN);
+            if (!force && existingRefresh && existingMasterFolder && existingToken && existingToken !== 'direct_vault_session') {
                 return await this.getValidAccessToken();
             }
 
@@ -44,10 +50,16 @@ export const GoogleDriveDirectService = {
                 if (res.client_secret) await AsyncStorage.setItem(GDRIVE_KEYS.CLIENT_SECRET, res.client_secret);
                 if (res.account_email) await AsyncStorage.setItem(GDRIVE_KEYS.USER_EMAIL, res.account_email);
                 if (res.admin_email) await AsyncStorage.setItem(GDRIVE_KEYS.ADMIN_EMAIL, res.admin_email);
+                if (!res.account_email) {
+                    await this.fetchUserProfile(res.access_token).catch(() => {});
+                }
+                _lastDiagnostic = `Token Drive OK (Folder: ${res.folder_id || 'default'})`;
                 return res.access_token;
+            } else {
+                _lastDiagnostic = `Bootstrap Drive gagal: ${res?.message || 'Respons kosong'}`;
             }
         } catch (e) {
-            // Server offline / decoupled — silent fallback to local Google Drive credentials
+            _lastDiagnostic = `Bootstrap Drive gagal: ${e?.message || e}`;
         }
         return await this.getValidAccessToken();
     },
@@ -521,10 +533,24 @@ export const GoogleDriveDirectService = {
         if (!token) {
             token = await this.syncCredentialsFromServer(true);
         }
-        if (!token) return [];
+        if (!token) {
+            _lastDiagnostic = 'Token Google Drive kosong / belum terhubung. Silakan logout lalu login ulang dengan akun Anda.';
+            return [];
+        }
 
-        const rootFolderId = await this.ensureVaultFolder(token);
-        if (!rootFolderId) return [];
+        let rootFolderId = await this.ensureVaultFolder(token);
+        if (!rootFolderId) {
+            // Retry once after refreshing token
+            const refreshed = (await this.refreshAccessTokenDirectly()) || (await this.syncCredentialsFromServer(true));
+            if (refreshed) {
+                token = refreshed;
+                rootFolderId = await this.ensureVaultFolder(token);
+            }
+        }
+        if (!rootFolderId) {
+            _lastDiagnostic = 'Folder ID Google Drive tidak ditemukan / tidak bisa diakses (401/403).';
+            return [];
+        }
 
         const queue = [{ id: rootFolderId, folderName: '', folderPath: '' }];
         const visited = new Set();
@@ -548,7 +574,7 @@ export const GoogleDriveDirectService = {
                 });
 
                 if (res.status === 401) {
-                    const refreshed = await this.refreshAccessTokenDirectly();
+                    const refreshed = (await this.refreshAccessTokenDirectly()) || (await this.syncCredentialsFromServer(true));
                     if (refreshed) {
                         token = refreshed;
                         res = await fetch(url, {
@@ -558,6 +584,8 @@ export const GoogleDriveDirectService = {
                 }
 
                 if (!res.ok) {
+                    const errBody = await res.text().catch(() => '');
+                    _lastDiagnostic = `Google Drive HTTP ${res.status} pada Folder ${curr.id}: ${errBody.slice(0, 120)}`;
                     break;
                 }
 
@@ -589,6 +617,7 @@ export const GoogleDriveDirectService = {
             } while (pageToken);
         }
 
+        _lastDiagnostic = `Terhubung • Folder: ${rootFolderId} • Ditemukan ${allFiles.length} berkas di ${visited.size} folder`;
         return allFiles;
     },
 
