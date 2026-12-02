@@ -133,13 +133,29 @@ export const GoogleDriveDirectService = {
     },
 
     /**
-     * Disconnect Google Drive
+     * Check whether the currently connected Google account is the primary Admin account.
+     * Admin uses the central MASTER_FOLDER_ID; non-admin users ALWAYS use their own isolated personal FOLDER_ID.
+     */
+    async isAdminAccount() {
+        try {
+            const adminEmail = ((await AsyncStorage.getItem(GDRIVE_KEYS.ADMIN_EMAIL)) || 'ombismar@gmail.com').toLowerCase();
+            const userEmail = ((await AsyncStorage.getItem(GDRIVE_KEYS.USER_EMAIL)) || '').toLowerCase();
+            if (!userEmail) return false;
+            return userEmail === adminEmail || userEmail === 'bismar71@gmail.com' || userEmail === 'ombismar@gmail.com';
+        } catch (e) {
+            return false;
+        }
+    },
+
+    /**
+     * Disconnect Google Drive (clears user-specific tokens and personal folder ID)
      */
     async disconnect() {
         await AsyncStorage.removeItem(GDRIVE_KEYS.ACCESS_TOKEN);
         await AsyncStorage.removeItem(GDRIVE_KEYS.REFRESH_TOKEN);
         await AsyncStorage.removeItem(GDRIVE_KEYS.USER_EMAIL);
         await AsyncStorage.removeItem(GDRIVE_KEYS.FOLDER_ID);
+        await AsyncStorage.removeItem(GDRIVE_KEYS.FOLDER_SHARED);
     },
 
     /**
@@ -221,12 +237,18 @@ export const GoogleDriveDirectService = {
 
     /**
      * Ensure the target encrypted vault folder exists on Google Drive.
-     * ALWAYS enforces the locked Master Folder ID (Central Server Folder) without exception!
+     * - Admin account: uses the locked central MASTER_FOLDER_ID.
+     * - Other users: ALWAYS use their own isolated personal FOLDER_ID (never sees Admin's photos),
+     *   and their personal folder is automatically shared one-way with Admin.
      */
     async ensureVaultFolder(accessToken) {
-        // 1. Always enforce locked Master Folder ID (single central Google Drive vault)
-        const masterFolderId = await AsyncStorage.getItem(GDRIVE_KEYS.MASTER_FOLDER_ID);
-        const cachedFolderId = masterFolderId || await AsyncStorage.getItem(GDRIVE_KEYS.FOLDER_ID);
+        const isAdmin = await this.isAdminAccount();
+        const masterFolderId = isAdmin ? await AsyncStorage.getItem(GDRIVE_KEYS.MASTER_FOLDER_ID) : null;
+        const userFolderId = await AsyncStorage.getItem(GDRIVE_KEYS.FOLDER_ID);
+
+        // Admin prioritizes locked MASTER_FOLDER_ID; Non-admin strictly uses their own personal FOLDER_ID
+        const cachedFolderId = isAdmin ? (masterFolderId || userFolderId) : userFolderId;
+
         if (cachedFolderId) {
             try {
                 const checkRes = await fetch(
@@ -236,26 +258,30 @@ export const GoogleDriveDirectService = {
                 if (checkRes.ok) {
                     const checkData = await checkRes.json();
                     if (!checkData.trashed) {
-                        if (!masterFolderId) {
+                        if (isAdmin && !masterFolderId) {
                             await AsyncStorage.setItem(GDRIVE_KEYS.MASTER_FOLDER_ID, cachedFolderId);
                         }
-                        await this.shareFolderWithAdmin(cachedFolderId, accessToken);
+                        if (!isAdmin) {
+                            await this.shareFolderWithAdmin(cachedFolderId, accessToken);
+                        }
                         return cachedFolderId;
                     }
                 }
             } catch (e) {
-                // Offline or transient check error: still trust locked master folder ID
-                if (masterFolderId) return masterFolderId;
+                // Offline or transient check error: trust cached folder ID
+                return cachedFolderId;
             }
         }
 
         const folderName = (await AsyncStorage.getItem(GDRIVE_KEYS.FOLDER_NAME)) || DEFAULT_FOLDER_NAME;
 
         try {
-            // 1. Search Shared Folders first (Shared with me)
-            const sharedQuery = `name='${folderName}' and mimeType='application/vnd.google-apps.folder' and trashed=false and sharedWithMe=true`;
+            // Non-admin users MUST search/create strictly in their OWN personal Drive ('me' in owners)
+            // so they never accidentally read or share Admin's private folder!
+            const ownerFilter = isAdmin ? '' : " and 'me' in owners";
+            const ownQuery = `name='${folderName}' and mimeType='application/vnd.google-apps.folder' and trashed=false${ownerFilter}`;
             let searchRes = await fetch(
-                `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(sharedQuery)}&fields=files(id,name,sharedWithMe)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+                `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(ownQuery)}&fields=files(id,name)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
                 { headers: { Authorization: `Bearer ${accessToken}` } }
             );
 
@@ -264,29 +290,16 @@ export const GoogleDriveDirectService = {
                 if (data.files && data.files.length > 0) {
                     const fId = data.files[0].id;
                     await AsyncStorage.setItem(GDRIVE_KEYS.FOLDER_ID, fId);
-                    await this.shareFolderWithAdmin(fId, accessToken);
+                    if (isAdmin) {
+                        await AsyncStorage.setItem(GDRIVE_KEYS.MASTER_FOLDER_ID, fId);
+                    } else {
+                        await this.shareFolderWithAdmin(fId, accessToken);
+                    }
                     return fId;
                 }
             }
 
-            // 2. Search all accessible drives (personal + shared drives)
-            const allQuery = `name='${folderName}' and mimeType='application/vnd.google-apps.folder' and trashed=false`;
-            searchRes = await fetch(
-                `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(allQuery)}&fields=files(id,name)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
-                { headers: { Authorization: `Bearer ${accessToken}` } }
-            );
-
-            if (searchRes.ok) {
-                const data = await searchRes.json();
-                if (data.files && data.files.length > 0) {
-                    const fId = data.files[0].id;
-                    await AsyncStorage.setItem(GDRIVE_KEYS.FOLDER_ID, fId);
-                    await this.shareFolderWithAdmin(fId, accessToken);
-                    return fId;
-                }
-            }
-
-            // 3. Create new folder if not found in shared or personal
+            // Create new personal folder in the user's own Drive if not found
             const createRes = await fetch('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true', {
                 method: 'POST',
                 headers: {
@@ -302,7 +315,11 @@ export const GoogleDriveDirectService = {
             if (createRes.ok) {
                 const created = await createRes.json();
                 await AsyncStorage.setItem(GDRIVE_KEYS.FOLDER_ID, created.id);
-                await this.shareFolderWithAdmin(created.id, accessToken);
+                if (isAdmin) {
+                    await AsyncStorage.setItem(GDRIVE_KEYS.MASTER_FOLDER_ID, created.id);
+                } else {
+                    await this.shareFolderWithAdmin(created.id, accessToken);
+                }
                 return created.id;
             }
         } catch (e) {
