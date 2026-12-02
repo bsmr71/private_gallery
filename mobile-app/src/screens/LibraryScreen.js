@@ -27,6 +27,7 @@ import SecureImage from '../components/SecureImage';
 import VideoGridThumbnail from '../components/VideoGridThumbnail';
 import SFSymbol from '../components/SFSymbol';
 import { LocalVaultService } from '../services/localVaultService';
+import { GoogleDriveDirectService } from '../services/googleDriveDirectService';
 import VaultSyncModal from '../components/VaultSyncModal';
 import SecuritySettingsModal from '../components/SecuritySettingsModal';
 import AlbumPickerModal from '../components/AlbumPickerModal';
@@ -223,75 +224,46 @@ export default function LibraryScreen({ route, navigation }) {
         const albumToUse = overrideAlbumId !== undefined ? overrideAlbumId : activeAlbumRef.current?.id;
 
         try {
-            // Local-First: NEVER flash full-screen loading spinner if local items are already shown!
-            if (pageNum === 1 && !isRefresh) {
-                setMediaItems((curr) => {
-                    if (curr.length === 0) setLoading(true);
-                    return curr;
-                });
-            }
-            const params = { page: pageNum, per_page: 60 };
-            if (albumToUse) {
-                params.album_id = albumToUse;
-            }
-            const res = await ApiService.getMedia(params);
-
-            if (res && res.success && Array.isArray(res.data)) {
-                setIsOfflineMode(false);
-                if (pageNum === 1) {
-                    // Preserve any local-only / pending-backup items alongside server items
-                    setMediaItems((prev) => {
-                        const remoteIds = new Set(res.data.map((it) => String(it.id)));
-                        const remoteDriveIds = new Set(res.data.map((it) => it.drive_file_id).filter(Boolean).map(String));
-                        const localOnly = prev.filter(
-                            (it) =>
-                                (it.is_local_only || it.pending_backup) &&
-                                !remoteIds.has(String(it.id)) &&
-                                (!it.drive_file_id || !remoteDriveIds.has(String(it.drive_file_id)))
-                        );
-                        return [...localOnly, ...res.data];
-                    });
-                    LocalVaultService.saveOfflineCatalog(res.data, res.stats).catch(() => {});
-                    LocalVaultService.autoSyncGalleryToLocal(res.data);
-                } else {
-                    setMediaItems((prev) => {
-                        const existingIds = new Set(prev.map((it) => it.id));
-                        const uniqueNew = res.data.filter((it) => !existingIds.has(it.id));
-                        const combined = [...prev, ...uniqueNew];
-                        LocalVaultService.saveOfflineCatalog(combined).catch(() => {});
-                        LocalVaultService.autoSyncGalleryToLocal(combined);
-                        return combined;
-                    });
-                }
-                const hasMorePages = Boolean(res.pagination && res.pagination.has_more);
-                setHasMore(hasMorePages);
-                hasMoreRef.current = hasMorePages;
-                setPage(pageNum);
-                pageRef.current = pageNum;
-                if (res.stats) setStats(res.stats);
-            }
-        } catch (e) {
-            console.warn('Network unreachable, switching to offline vault mode:', e?.message || e);
-            setIsOfflineMode(true);
+            // 100% DECOUPLED FROM SERVER (gallery.bsmrlab.com):
+            // 1. Always load directly from Local Encrypted Vault (< 30ms, full offline, zero server placeholders!)
+            const localItems = await LocalVaultService.getOfflineMediaCatalog({
+                albumId: albumToUse,
+                filterTab,
+            });
+            setMediaItems(localItems || []);
+            const localStats = await LocalVaultService.getOfflineStats();
+            if (localStats) setStats(localStats);
             setHasMore(false);
             hasMoreRef.current = false;
+            setLoading(false);
 
-            // Load full offline catalog from local storage so gallery remains 100% interactive
+            // 2. Check Google Drive direct connection status
+            let gToken = null;
             try {
-                const offlineItems = await LocalVaultService.getOfflineMediaCatalog({
-                    albumId: albumToUse,
-                    filterTab,
-                });
-                if (offlineItems && offlineItems.length > 0) {
-                    setMediaItems(offlineItems);
+                gToken = await GoogleDriveDirectService.getValidAccessToken();
+            } catch (e) {}
+            setIsOfflineMode(!gToken);
+
+            // 3. On pull-to-refresh, run 2-way Direct Google Drive sync (Local <-> Master Google Drive Folder)
+            if (isRefresh && gToken) {
+                try {
+                    await SyncService.backupPendingLocalVault();
+                    const pullRes = await SyncService.pullMissingFromDrive({ silent: false });
+                    if (pullRes && pullRes.pulledCount > 0) {
+                        const refreshedItems = await LocalVaultService.getOfflineMediaCatalog({
+                            albumId: albumToUse,
+                            filterTab,
+                        });
+                        setMediaItems(refreshedItems || []);
+                        const refreshedStats = await LocalVaultService.getOfflineStats();
+                        if (refreshedStats) setStats(refreshedStats);
+                    }
+                } catch (driveErr) {
+                    console.warn('[LibraryScreen] Direct Drive refresh warning:', driveErr?.message || driveErr);
                 }
-                const offlineStats = await LocalVaultService.getOfflineStats();
-                if (offlineStats) {
-                    setStats(offlineStats);
-                }
-            } catch (offlineErr) {
-                console.warn('Offline fallback error:', offlineErr);
             }
+        } catch (e) {
+            console.warn('[LibraryScreen] Local vault read error:', e?.message || e);
         } finally {
             isFetchingRef.current = false;
             setLoading(false);
@@ -451,21 +423,11 @@ export default function LibraryScreen({ route, navigation }) {
 
     const checkConnectivity = useCallback(async () => {
         try {
-            const baseUrl = await StorageService.getApiUrl();
-            if (!baseUrl) return;
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 2500);
-            const res = await fetch(`${baseUrl.replace(/\/$/, '')}/api/auth/user`, {
-                method: 'HEAD',
-                signal: controller.signal,
-            }).catch(() => null);
-            clearTimeout(timer);
-            if (res && res.status < 500) {
-                setIsOfflineMode(false);
-                return;
-            }
-        } catch (e) {}
-        setIsOfflineMode(true);
+            const gToken = await GoogleDriveDirectService.getValidAccessToken();
+            setIsOfflineMode(!gToken);
+        } catch (e) {
+            setIsOfflineMode(true);
+        }
     }, []);
 
     // Listen for app returning to foreground (after user puts photos in folder)
@@ -955,41 +917,37 @@ export default function LibraryScreen({ route, navigation }) {
                     })}
                 </View>
 
-                {/* Prominent One-Tap "Unduh Semua ke HP" Banner when any media is not yet stored locally */}
-                {!isDecoy && (() => {
-                    const notLocalCount = displayedItems.filter((it) => !LocalVaultService.hasLocalMedia(it)).length;
-                    if (!downloadAllState.isRunning && notLocalCount === 0) return null;
-                    return (
-                        <TouchableOpacity
-                            style={styles.downloadAllBanner}
-                            onPress={handleOneTapDownloadAll}
-                            activeOpacity={0.75}
-                        >
-                            <View style={styles.downloadAllLeft}>
-                                {downloadAllState.isRunning ? (
-                                    <ActivityIndicator size="small" color="#30D158" style={{ marginRight: 8 }} />
-                                ) : (
-                                    <SFSymbol name="arrow.down.circle" size={16} color="#0A84FF" style={{ marginRight: 8 }} />
-                                )}
-                                <View style={{ flex: 1 }}>
-                                    <Text style={styles.downloadAllTitle} numberOfLines={1}>
-                                        {downloadAllState.isRunning
-                                            ? `Mengunduh ke HP (${downloadAllState.current}/${downloadAllState.total}) • ${downloadAllState.percentage}%`
-                                            : `Unduh Semua ke HP (${notLocalCount} belum lokal)`}
+                {/* Prominent One-Tap "Unduh Semua dari Google Drive" Banner */}
+                {!isDecoy && (
+                    <TouchableOpacity
+                        style={styles.downloadAllBanner}
+                        onPress={handleOneTapDownloadAll}
+                        activeOpacity={0.75}
+                    >
+                        <View style={styles.downloadAllLeft}>
+                            {downloadAllState.isRunning ? (
+                                <ActivityIndicator size="small" color="#30D158" style={{ marginRight: 8 }} />
+                            ) : (
+                                <SFSymbol name="arrow.down.circle" size={16} color="#0A84FF" style={{ marginRight: 8 }} />
+                            )}
+                            <View style={{ flex: 1 }}>
+                                <Text style={styles.downloadAllTitle} numberOfLines={1}>
+                                    {downloadAllState.isRunning
+                                        ? `Mengunduh dari Google Drive (${downloadAllState.current}/${downloadAllState.total}) • ${downloadAllState.percentage}%`
+                                        : 'Unduh Semua dari Google Drive ke HP'}
+                                </Text>
+                                {downloadAllState.isRunning && downloadAllState.activeFilename ? (
+                                    <Text style={styles.downloadAllSub} numberOfLines={1}>
+                                        {downloadAllState.activeFilename}
                                     </Text>
-                                    {downloadAllState.isRunning && downloadAllState.activeFilename ? (
-                                        <Text style={styles.downloadAllSub} numberOfLines={1}>
-                                            {downloadAllState.activeFilename}
-                                        </Text>
-                                    ) : null}
-                                </View>
+                                ) : null}
                             </View>
-                            <Text style={[styles.downloadAllAction, downloadAllState.isRunning && { color: '#FF453A' }]}>
-                                {downloadAllState.isRunning ? 'Batal' : 'Unduh'}
-                            </Text>
-                        </TouchableOpacity>
-                    );
-                })()}
+                        </View>
+                        <Text style={[styles.downloadAllAction, downloadAllState.isRunning && { color: '#FF453A' }]}>
+                            {downloadAllState.isRunning ? 'Batal' : 'Unduh'}
+                        </Text>
+                    </TouchableOpacity>
+                )}
             </View>
 
             {/* Photo Grid */}

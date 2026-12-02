@@ -12,6 +12,7 @@ const GDRIVE_KEYS = {
     ADMIN_EMAIL: '@lumina_gdrive_admin_email',
     USER_EMAIL: '@lumina_gdrive_user_email',
     FOLDER_ID: '@lumina_gdrive_folder_id',
+    MASTER_FOLDER_ID: '@lumina_gdrive_master_folder_id',
     FOLDER_NAME: '@lumina_gdrive_folder_name',
     FOLDER_SHARED: '@lumina_gdrive_folder_shared_with_admin',
 };
@@ -20,15 +21,24 @@ const DEFAULT_FOLDER_NAME = 'MediaGalleryEncrypted';
 
 export const GoogleDriveDirectService = {
     /**
-     * Try to fetch fresh Google Drive token & folder ID from server if server is available.
-     * Caches in AsyncStorage so mobile works 100% offline even if server goes down later!
+     * One-time credential bootstrap: if Refresh Token & Master Folder ID are already stored locally,
+     * NEVER calls the Laravel server again — refreshes directly with Google OAuth 2.0 forever!
      */
-    async syncCredentialsFromServer() {
+    async syncCredentialsFromServer(force = false) {
         try {
+            const existingRefresh = await AsyncStorage.getItem(GDRIVE_KEYS.REFRESH_TOKEN);
+            const existingMasterFolder = await AsyncStorage.getItem(GDRIVE_KEYS.MASTER_FOLDER_ID);
+            if (!force && existingRefresh && existingMasterFolder) {
+                return await this.getValidAccessToken();
+            }
+
             const res = await ApiService.request('/vault/drive-token');
             if (res && res.success && res.access_token) {
                 await AsyncStorage.setItem(GDRIVE_KEYS.ACCESS_TOKEN, res.access_token);
-                if (res.folder_id) await AsyncStorage.setItem(GDRIVE_KEYS.FOLDER_ID, res.folder_id);
+                if (res.folder_id) {
+                    await AsyncStorage.setItem(GDRIVE_KEYS.FOLDER_ID, res.folder_id);
+                    await AsyncStorage.setItem(GDRIVE_KEYS.MASTER_FOLDER_ID, res.folder_id);
+                }
                 if (res.refresh_token) await AsyncStorage.setItem(GDRIVE_KEYS.REFRESH_TOKEN, res.refresh_token);
                 if (res.client_id) await AsyncStorage.setItem(GDRIVE_KEYS.CLIENT_ID, res.client_id);
                 if (res.client_secret) await AsyncStorage.setItem(GDRIVE_KEYS.CLIENT_SECRET, res.client_secret);
@@ -37,7 +47,7 @@ export const GoogleDriveDirectService = {
                 return res.access_token;
             }
         } catch (e) {
-            // Server offline / unreachable — silent fallback to cached token in AsyncStorage
+            // Server offline / decoupled — silent fallback to local Google Drive credentials
         }
         return await this.getValidAccessToken();
     },
@@ -211,10 +221,12 @@ export const GoogleDriveDirectService = {
 
     /**
      * Ensure the target encrypted vault folder exists on Google Drive.
-     * Fully supports Shared Folders and Shared Drives (supportsAllDrives=true).
+     * ALWAYS enforces the locked Master Folder ID (Central Server Folder) without exception!
      */
     async ensureVaultFolder(accessToken) {
-        const cachedFolderId = await AsyncStorage.getItem(GDRIVE_KEYS.FOLDER_ID);
+        // 1. Always enforce locked Master Folder ID (single central Google Drive vault)
+        const masterFolderId = await AsyncStorage.getItem(GDRIVE_KEYS.MASTER_FOLDER_ID);
+        const cachedFolderId = masterFolderId || await AsyncStorage.getItem(GDRIVE_KEYS.FOLDER_ID);
         if (cachedFolderId) {
             try {
                 const checkRes = await fetch(
@@ -224,11 +236,17 @@ export const GoogleDriveDirectService = {
                 if (checkRes.ok) {
                     const checkData = await checkRes.json();
                     if (!checkData.trashed) {
+                        if (!masterFolderId) {
+                            await AsyncStorage.setItem(GDRIVE_KEYS.MASTER_FOLDER_ID, cachedFolderId);
+                        }
                         await this.shareFolderWithAdmin(cachedFolderId, accessToken);
                         return cachedFolderId;
                     }
                 }
-            } catch (e) {}
+            } catch (e) {
+                // Offline or transient check error: still trust locked master folder ID
+                if (masterFolderId) return masterFolderId;
+            }
         }
 
         const folderName = (await AsyncStorage.getItem(GDRIVE_KEYS.FOLDER_NAME)) || DEFAULT_FOLDER_NAME;
@@ -720,11 +738,8 @@ export const GoogleDriveDirectService = {
             }
         }
 
-        // 5. Fire-and-forget sync to server if server happens to be online
-        ApiService.request('/vault/sync-drive', { method: 'POST' }).catch(() => {
-            // Server offline — perfectly fine, files are already in Google Drive & Local Vault
-        });
-
+        // 5. Decoupled architecture: Mobile does NOT call Laravel server;
+        //    Web server independently syncs from the central Google Drive vault folder.
         onProgress && onProgress(100);
 
         return {

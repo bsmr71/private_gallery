@@ -458,115 +458,106 @@ export const LocalVaultService = {
     },
 
     /**
-     * Retrieve offline media catalog from local storage for 0ms instant display without internet.
+     * Retrieve offline media catalog strictly from real local files in the private encrypted vault.
+     * 100% decoupled from server placeholders (zero gallery.bsmrlab.com URLs) and deduplicated by localUri.
      */
     async getOfflineMediaCatalog({ albumId = null, filterTab = 'all' } = {}) {
         await this.init();
 
-        const itemsMap = new Map();
+        const seenLocalUris = new Set();
+        let list = [];
 
-        // 1. Load catalog from AsyncStorage if present
-        try {
-            const rawCatalog = await AsyncStorage.getItem(CATALOG_KEY);
-            if (rawCatalog) {
-                const parsed = JSON.parse(rawCatalog);
-                if (Array.isArray(parsed)) {
-                    parsed.forEach((it) => {
-                        if (it && it.id) itemsMap.set(String(it.id), it);
-                    });
-                }
-            }
-        } catch (e) {
-            console.warn('[LocalVaultService] Error reading offline catalog:', e);
-        }
-
-        // 2. Merge all cached entries from localFilesMap so NO cached file is ever left out
         localFilesMap.forEach((entry, idStr) => {
-            const existing = itemsMap.get(idStr) || {};
+            if (!entry || !entry.localUri || seenLocalUris.has(entry.localUri)) return;
+            seenLocalUris.add(entry.localUri);
+
+            const itemData = entry.itemData || {};
             const isVideo = Boolean(
                 (entry.mimeType && entry.mimeType.includes('video')) ||
-                existing.type === 'video' ||
-                (entry.filename && entry.filename.match(/\.(mp4|mov|m4v)$/i))
+                itemData.type === 'video' ||
+                (entry.filename && entry.filename.match(/\.(mp4|mov|m4v|3gp|webm|mkv|avi)$/i))
             );
+            const safeThumb = (entry.localThumbUri && !entry.localThumbUri.endsWith('.enc'))
+                ? entry.localThumbUri
+                : (!isVideo && !entry.isEncrypted && !entry.localUri.endsWith('.enc') ? entry.localUri : null);
+            const safePlayable = (!entry.isEncrypted && !entry.localUri.endsWith('.enc')) ? entry.localUri : null;
+            const albumName = entry.albumName || itemData.album_name || (itemData.album && itemData.album.name) || null;
+            const resolvedAlbumId = itemData.album_id || (albumName ? `local_${albumName.toLowerCase()}` : null);
 
-            itemsMap.set(idStr, {
-                id: entry.mediaId || idStr,
-                title: entry.filename || existing.title || `Media #${idStr}`,
+            list.push({
+                id: String(entry.driveFileId || entry.mediaId || idStr),
+                local_media_id: String(entry.mediaId || idStr),
+                drive_file_id: entry.driveFileId || itemData.drive_file_id || null,
+                title: itemData.title || (entry.filename || `Media #${idStr}`).replace(/\.[^.]+$/, ''),
+                original_filename: entry.filename || itemData.original_filename || `media_${idStr}`,
                 type: isVideo ? 'video' : 'image',
-                mime_type: entry.mimeType || existing.mime_type || (isVideo ? 'video/mp4' : 'image/jpeg'),
-                thumbnail_url: entry.localThumbUri || (!entry.isEncrypted && entry.localUri ? entry.localUri : null) || existing.thumbnail_url,
-                stream_url: (!entry.isEncrypted && entry.localUri && !entry.localUri.endsWith('.enc')) ? entry.localUri : existing.stream_url,
-                download_url: (!entry.isEncrypted && entry.localUri && !entry.localUri.endsWith('.enc')) ? entry.localUri : existing.download_url,
-                is_favorite: entry.itemData?.is_favorite ?? existing.is_favorite ?? false,
-                created_at: entry.itemData?.created_at || existing.created_at || new Date(entry.cachedAt || Date.now()).toISOString(),
-                formatted_date: entry.itemData?.formatted_date || existing.formatted_date || '',
-                album_id: entry.itemData?.album_id ?? existing.album_id ?? null,
-                album: entry.itemData?.album || existing.album || null,
-                ...existing,
-                ...(entry.itemData || {}),
+                mime_type: entry.mimeType || itemData.mime_type || (isVideo ? 'video/mp4' : 'image/jpeg'),
+                size: entry.size || itemData.size || 0,
+                thumbnail_url: safeThumb,
+                stream_url: safePlayable,
+                download_url: safePlayable,
+                is_favorite: Boolean(itemData.is_favorite),
+                created_at: itemData.created_at || new Date(entry.cachedAt || Date.now()).toISOString(),
+                formatted_date: itemData.formatted_date || '',
+                album_id: resolvedAlbumId,
+                album_name: albumName,
+                pending_backup: Boolean(entry.pendingBackup),
+                is_local_only: !entry.driveFileId,
                 is_locally_cached: true,
                 localUri: entry.localUri,
-                localThumbUri: entry.localThumbUri || entry.localUri,
+                localThumbUri: safeThumb,
+                _cachedAt: entry.cachedAt || 0,
             });
         });
 
-        // 3. Mark each item's local cache status using smart resolution
-        let list = Array.from(itemsMap.values()).map((it) => {
-            const entry = this._resolveEntry(it);
-            if (entry) {
-                return {
-                    ...it,
-                    is_locally_cached: true,
-                    localUri: entry.localUri,
-                    localThumbUri: entry.localThumbUri || entry.localUri,
-                };
-            }
-            return {
-                ...it,
-                is_locally_cached: false,
-            };
-        });
-
-        // 4. Apply album filter if requested
+        // Apply album filter if requested
         if (albumId) {
-            list = list.filter((it) => String(it.album_id) === String(albumId));
+            list = list.filter((it) => String(it.album_id) === String(albumId) || String(it.album_name || '').toLowerCase() === String(albumId).replace(/^local_/, '').toLowerCase());
         }
 
-        // 5. Apply tab filter (image, video, favorite)
+        // Apply tab filter (image, video, favorite)
         if (filterTab === 'image') {
             list = list.filter((it) => it.type === 'image');
         } else if (filterTab === 'video') {
             list = list.filter((it) => it.type === 'video');
-        } else if (filterTab === 'favorite') {
+        } else if (filterTab === 'favorite' || filterTab === 'favorites') {
             list = list.filter((it) => Boolean(it.is_favorite));
         }
 
-        // 6. Deterministic sort: id descending
+        // Sort newest first by created_at / cachedAt
         list.sort((a, b) => {
-            const idA = Number(a.id) || 0;
-            const idB = Number(b.id) || 0;
-            return idB - idA;
+            const tA = new Date(a.created_at || 0).getTime() || a._cachedAt || 0;
+            const tB = new Date(b.created_at || 0).getTime() || b._cachedAt || 0;
+            return tB - tA;
         });
 
         return list;
     },
 
     /**
-     * Retrieve offline gallery stats
+     * Retrieve live local vault gallery stats (100% computed from local files on phone).
      */
     async getOfflineStats() {
-        try {
-            const raw = await AsyncStorage.getItem(STATS_KEY);
-            if (raw) return JSON.parse(raw);
-        } catch (e) {}
+        await this.init();
+        const items = await this.getOfflineMediaCatalog();
+        let images = 0;
+        let videos = 0;
+        let favorites = 0;
+        const albumSet = new Set();
 
-        const localCount = this.getLocalCount();
+        for (const it of items) {
+            if (it.type === 'video') videos++;
+            else images++;
+            if (it.is_favorite) favorites++;
+            if (it.album_name) albumSet.add(it.album_name.toLowerCase());
+        }
+
         return {
-            total: localCount,
-            images: localCount,
-            videos: 0,
-            favorites: 0,
-            albums: 0,
+            total: items.length,
+            images,
+            videos,
+            favorites,
+            albums: albumSet.size,
         };
     },
 
@@ -1043,81 +1034,66 @@ export const LocalVaultService = {
         try {
             await this.init();
 
-            // Step 0: Direct Google Drive Pull FIRST (works 100% independently even if Laravel server returns 500 or omits drive_file_id!)
-            let directPulledCount = 0;
-            try {
-                const { GoogleDriveDirectService } = require('./googleDriveDirectService');
-                const gToken = await GoogleDriveDirectService.getValidAccessToken();
-                if (gToken && !albumId) {
-                    this._downloadProgress = {
-                        current: 0,
-                        total: 1,
-                        percentage: 5,
-                        activeFilename: 'Menghubungkan langsung ke Google Drive...',
-                    };
-                    onProgress && onProgress(this._downloadProgress);
-
-                    const { SyncService } = require('./syncService');
-                    if (SyncService?.pullMissingFromDrive) {
-                        const pullRes = await SyncService.pullMissingFromDrive({ silent: false });
-                        directPulledCount = pullRes?.pulledCount || 0;
-                    }
-                }
-            } catch (directPullErr) {
-                console.warn('[LocalVaultService] Direct Drive pull step warning:', directPullErr?.message || directPullErr);
+            // 100% DECOUPLED DIRECT-TO-GOOGLE-DRIVE DOWNLOAD (ZERO gallery.bsmrlab.com API calls!)
+            const { GoogleDriveDirectService } = require('./googleDriveDirectService');
+            const gToken = await GoogleDriveDirectService.getValidAccessToken();
+            if (!gToken) {
+                throw new Error('Akun Google Drive belum terhubung di HP. Silakan hubungkan Google Drive terlebih dahulu.');
             }
 
-            // Clear stale expo-image placeholder cache so newly downloaded real local thumbnails show immediately
+            this._downloadProgress = {
+                current: 0,
+                total: 1,
+                percentage: 10,
+                activeFilename: 'Memindai seluruh folder & subfolder Google Drive...',
+            };
+            onProgress && onProgress(this._downloadProgress);
+
+            const { SyncService } = require('./syncService');
+            const unsub = SyncService.subscribe((st) => {
+                if (st.isSyncing && st.total > 0) {
+                    this._downloadProgress = {
+                        current: st.current || 0,
+                        total: st.total || 0,
+                        percentage: st.percentage || 0,
+                        activeFilename: st.currentFilename || 'Mengunduh dari Google Drive...',
+                    };
+                    onProgress && onProgress(this._downloadProgress);
+                }
+            });
+
+            let directPulledCount = 0;
+            try {
+                const pullRes = await SyncService.pullMissingFromDrive({ silent: false });
+                directPulledCount = pullRes?.pulledCount || 0;
+            } finally {
+                unsub && unsub();
+            }
+
+            // Clear stale expo-image cache so newly downloaded real local thumbnails render immediately
             try {
                 const { Image: ExpoImage } = require('expo-image');
                 if (ExpoImage?.clearMemoryCache) await ExpoImage.clearMemoryCache();
                 if (directPulledCount > 0 && ExpoImage?.clearDiskCache) await ExpoImage.clearDiskCache();
             } catch (cacheErr) {}
 
-            let targetItems = items;
-            if (!targetItems || targetItems.length === 0) {
-                try {
-                    const { ApiService } = require('./api');
-                    let currentPage = 1;
-                    let allFetched = [];
-                    let hasMore = true;
-
-                    while (hasMore && !this._downloadCancelled) {
-                        const params = { all: 1, per_page: 2000, page: currentPage };
-                        if (albumId) params.album_id = albumId;
-                        const res = await ApiService.getMedia(params);
-                        if (res && res.success && Array.isArray(res.data)) {
-                            allFetched = allFetched.concat(res.data);
-                            const pag = res.pagination || res.meta;
-                            const hasNextPage = pag
-                                ? (Boolean(pag.has_more) || pag.current_page < pag.last_page)
-                                : false;
-                            if (hasNextPage && res.data.length > 0) {
-                                currentPage++;
-                            } else {
-                                hasMore = false;
-                            }
-                        } else {
-                            hasMore = false;
-                        }
-                    }
-                    targetItems = allFetched;
-                    if (targetItems.length > 0) {
-                        await this.saveOfflineCatalog(targetItems);
-                    }
-                } catch (apiErr) {
-                    // Server offline — use local catalog
-                    targetItems = await this.getOfflineMediaCatalog({ albumId });
-                }
-            }
-
-            const total = targetItems.length;
-            if (total === 0) {
-                this._isDownloadingAll = false;
-                this._downloadProgress = { current: directPulledCount, total: directPulledCount, percentage: 100, activeFilename: '' };
-                onComplete && onComplete({ successCount: directPulledCount, total: directPulledCount, skippedCount: 0, cancelled: false });
-                return;
-            }
+            const totalLocal = (await this.getOfflineMediaCatalog({ albumId })).length;
+            this._isDownloadingAll = false;
+            this._downloadProgress = {
+                current: totalLocal,
+                total: totalLocal,
+                percentage: 100,
+                activeFilename: 'Selesai',
+            };
+            onProgress && onProgress(this._downloadProgress);
+            onComplete && onComplete({
+                successCount: directPulledCount,
+                total: totalLocal,
+                skippedCount: Math.max(0, totalLocal - directPulledCount),
+                failedCount: 0,
+                cancelled: this._downloadCancelled,
+            });
+            return;
 
             let completed = 0;
             let skipped = 0;

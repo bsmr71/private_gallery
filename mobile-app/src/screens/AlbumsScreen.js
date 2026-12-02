@@ -87,24 +87,12 @@ export default function AlbumsScreen({ navigation }) {
             return;
         }
 
-        // 1. Local-first: display local vault albums instantly (< 30ms) with zero spinner
-        const localAlbums = await loadLocalAlbums();
-        if (localAlbums.length > 0) {
-            setAlbums((prev) => (prev.length === 0 ? localAlbums : prev));
-        }
-
-        // 2. Refresh from server silently in background
+        // 100% Decoupled Local-First: derive albums directly from Local Encrypted Vault (zero server calls!)
         try {
-            const res = await ApiService.getAlbums();
-            if (res && res.success && Array.isArray(res.data)) {
-                setAlbums(res.data);
-            }
+            const localAlbums = await loadLocalAlbums();
+            setAlbums(localAlbums);
         } catch (e) {
-            // Offline: keep local albums
-            if (localAlbums.length > 0) {
-                setAlbums(localAlbums);
-            }
-            console.warn('Fetch albums offline fallback:', e?.message || e);
+            console.warn('Load local albums error:', e?.message || e);
         } finally {
             setLoading(false);
             setRefreshing(false);

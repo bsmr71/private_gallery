@@ -47,22 +47,12 @@ export default function FavoritesScreen() {
             return;
         }
 
-        // 1. Local-first: load offline favorites instantly with zero loading spinner
+        // 100% Decoupled Local-First: load favorites directly from Local Encrypted Vault (zero server calls!)
         try {
-            const localFavs = await LocalVaultService.getOfflineMediaCatalog({ filterTab: 'favorites' });
-            if (localFavs && localFavs.length > 0) {
-                setMediaItems((prev) => (prev.length === 0 ? localFavs : prev));
-            }
-        } catch (e) {}
-
-        // 2. Refresh from server silently in background
-        try {
-            const res = await ApiService.getMedia({ favorite: 1, per_page: 100 });
-            if (res && res.success && Array.isArray(res.data)) {
-                setMediaItems(res.data);
-            }
+            const localFavs = await LocalVaultService.getOfflineMediaCatalog({ filterTab: 'favorite' });
+            setMediaItems(localFavs || []);
         } catch (e) {
-            console.warn('Fetch favorites offline fallback:', e?.message || e);
+            console.warn('Load local favorites error:', e?.message || e);
         } finally {
             setLoading(false);
             setRefreshing(false);

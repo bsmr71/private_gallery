@@ -212,9 +212,7 @@ export default function App() {
                     setIsLocked(true);
                     SecurityService.setAppLocked(true);
                 }
-                // Verify session with server and check for remote PIN reset
-                checkSecuritySync();
-                // Proactively cache Google Drive credentials for offline direct upload
+                // One-time Google Drive credential bootstrap (once cached, mobile is 100% decoupled from server!)
                 GoogleDriveDirectService.syncCredentialsFromServer().catch(() => { });
                 // Initialize background sync task with OS scheduler
                 BackgroundSyncService.init().catch(() => { });
