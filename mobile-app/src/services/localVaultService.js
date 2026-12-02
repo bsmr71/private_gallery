@@ -6,6 +6,8 @@ import { MediaUrlHelper } from './mediaUrl';
 import { CryptoService } from './cryptoService';
 
 const VAULT_DIR = `${FileSystemLegacy.documentDirectory}vault_storage/`;
+const INDEX_FILE = `${VAULT_DIR}.vault_index.json`;
+const CATALOG_FILE = `${VAULT_DIR}.vault_catalog.json`;
 const INDEX_KEY = '@vault_local_files_index';
 const CATALOG_KEY = '@vault_offline_catalog';
 const STATS_KEY = '@vault_offline_stats';
@@ -48,50 +50,89 @@ export const LocalVaultService = {
                 await FileSystemLegacy.writeAsStringAsync(nomediaUri, '');
             }
 
-            // 2. Load stored index from AsyncStorage
-            const rawIndex = await AsyncStorage.getItem(INDEX_KEY);
-            if (rawIndex) {
-                const parsed = JSON.parse(rawIndex);
-                if (Array.isArray(parsed)) {
-                    // Filter out corrupt / 0-byte entries from previous failed downloads
-                    const validEntries = parsed.filter((item) => !item.size || item.size >= 512);
-                    localFilesMap = new Map(validEntries.map((item) => [String(item.mediaId), item]));
-                    if (validEntries.length !== parsed.length) {
-                        await this._persistIndex();
+            // 2. Load stored index from file-based JSON (NO 2MB Android AsyncStorage CursorWindow limit!)
+            let loadedFromFile = false;
+            try {
+                const idxFileInfo = await FileSystemLegacy.getInfoAsync(INDEX_FILE);
+                if (idxFileInfo.exists) {
+                    const rawFileIndex = await FileSystemLegacy.readAsStringAsync(INDEX_FILE);
+                    if (rawFileIndex) {
+                        const parsed = JSON.parse(rawFileIndex);
+                        if (Array.isArray(parsed)) {
+                            const validEntries = parsed.filter((item) => item && item.localUri && (!item.size || item.size >= 512));
+                            validEntries.forEach((item) => {
+                                localFilesMap.set(String(item.mediaId), item);
+                                if (item.driveFileId) localFilesMap.set(String(item.driveFileId), item);
+                            });
+                            loadedFromFile = true;
+                        }
                     }
+                }
+            } catch (fileIdxErr) {
+                console.warn('[LocalVaultService] Index file read warning:', fileIdxErr?.message || fileIdxErr);
+            }
+
+            // Legacy migration from AsyncStorage (isolated try/catch so Android >2MB CursorWindow error NEVER blocks disk scan!)
+            if (!loadedFromFile) {
+                try {
+                    const rawIndex = await AsyncStorage.getItem(INDEX_KEY);
+                    if (rawIndex) {
+                        const parsed = JSON.parse(rawIndex);
+                        if (Array.isArray(parsed)) {
+                            const validEntries = parsed.filter((item) => item && item.localUri && (!item.size || item.size >= 512));
+                            validEntries.forEach((item) => {
+                                localFilesMap.set(String(item.mediaId), item);
+                                if (item.driveFileId) localFilesMap.set(String(item.driveFileId), item);
+                            });
+                            await this._persistIndex();
+                        }
+                    }
+                } catch (legacyErr) {
+                    console.warn('[LocalVaultService] Legacy AsyncStorage index too large or corrupt, clearing key & recovering from disk:', legacyErr?.message || legacyErr);
+                    AsyncStorage.removeItem(INDEX_KEY).catch(() => {});
                 }
             }
 
-            // 3. Scan VAULT_DIR to auto-recover any orphaned files on disk
-            // (e.g. after APK update, AsyncStorage cache reset, or index desync)
+            // 3. ALWAYS scan VAULT_DIR to auto-recover ALL files on disk (recovers full 9+ GB local vault!)
             try {
                 const diskFiles = await FileSystemLegacy.readDirectoryAsync(VAULT_DIR);
+                const knownUris = new Set(Array.from(localFilesMap.values()).map((e) => e && e.localUri).filter(Boolean));
                 let recoveredCount = 0;
 
                 for (const filename of diskFiles) {
-                    if (!filename || filename === '.nomedia' || filename.startsWith('thumb_')) continue;
+                    if (!filename || filename.startsWith('.') || filename.startsWith('thumb_')) continue;
+
+                    const fileUri = `${VAULT_DIR}${filename}`;
+                    if (knownUris.has(fileUri)) continue;
 
                     let mediaId = null;
                     let isVideo = false;
+                    const isEncFile = filename.toLowerCase().endsWith('.enc');
 
                     const fullMatch = filename.match(/^full_([^_.]+)\.([a-zA-Z0-9]+)$/i);
                     const cloudMatch = filename.match(/^cloud_(.+)_([0-9]+)\.([a-zA-Z0-9]+)$/i);
                     const vaultMatch = filename.match(/^vault_(.+)_([0-9]+)\.([a-zA-Z0-9]+)$/i);
-                    const isEncFile = filename.toLowerCase().endsWith('.enc');
 
                     if (fullMatch) {
                         mediaId = fullMatch[1];
-                        isVideo = ['mp4', 'mov', 'm4v', '3gp', 'webm'].includes(fullMatch[2].toLowerCase());
+                        isVideo = ['mp4', 'mov', 'm4v', '3gp', 'webm', 'mkv', 'avi'].includes(fullMatch[2].toLowerCase());
                     } else if (cloudMatch) {
                         mediaId = cloudMatch[1];
-                        isVideo = ['mp4', 'mov', 'm4v', '3gp', 'webm'].includes(cloudMatch[3].toLowerCase());
+                        isVideo = ['mp4', 'mov', 'm4v', '3gp', 'webm', 'mkv', 'avi'].includes(cloudMatch[3].toLowerCase());
                     } else if (vaultMatch) {
                         mediaId = vaultMatch[1];
-                        isVideo = ['mp4', 'mov', 'm4v', '3gp', 'webm'].includes(vaultMatch[3].toLowerCase());
+                        isVideo = ['mp4', 'mov', 'm4v', '3gp', 'webm', 'mkv', 'avi'].includes(vaultMatch[3].toLowerCase());
+                    } else {
+                        // Catch-all: recover ANY media or .enc file stored in VAULT_DIR regardless of naming pattern
+                        const ext = filename.includes('.') ? filename.split('.').pop().toLowerCase() : '';
+                        const knownMediaExt = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'mp4', 'mov', 'm4v', '3gp', 'webm', 'mkv', 'avi', 'enc'].includes(ext);
+                        if (knownMediaExt) {
+                            mediaId = filename.replace(/\.[^.]+$/, '');
+                            isVideo = ['mp4', 'mov', 'm4v', '3gp', 'webm', 'mkv', 'avi'].includes(ext);
+                        }
                     }
 
                     if (mediaId && !localFilesMap.has(String(mediaId))) {
-                        const fileUri = `${VAULT_DIR}${filename}`;
                         const fileInfo = await FileSystemLegacy.getInfoAsync(fileUri);
                         if (fileInfo.exists && (!fileInfo.size || fileInfo.size >= 512)) {
                             const thumbUri = `${VAULT_DIR}thumb_${mediaId}.jpg`;
@@ -109,13 +150,14 @@ export const LocalVaultService = {
                             };
 
                             localFilesMap.set(String(mediaId), entry);
+                            knownUris.add(fileUri);
                             recoveredCount++;
                         }
                     }
                 }
 
                 if (recoveredCount > 0) {
-                    console.log(`[LocalVaultService] Auto-recovered ${recoveredCount} orphaned files from disk storage`);
+                    console.log(`[LocalVaultService] Auto-recovered ${recoveredCount} files from disk storage`);
                     await this._persistIndex();
                 }
             } catch (scanErr) {
@@ -411,12 +453,19 @@ export const LocalVaultService = {
     },
 
     /**
-     * Persist current in-memory map to AsyncStorage
+     * Persist current in-memory map to file-based JSON (supports 100,000+ items with ZERO 2MB Android CursorWindow limit!)
      */
     async _persistIndex() {
         try {
-            const list = Array.from(localFilesMap.values());
-            await AsyncStorage.setItem(INDEX_KEY, JSON.stringify(list));
+            const seen = new Set();
+            const list = [];
+            for (const entry of localFilesMap.values()) {
+                if (entry && entry.localUri && !seen.has(entry.localUri)) {
+                    seen.add(entry.localUri);
+                    list.push(entry);
+                }
+            }
+            await FileSystemLegacy.writeAsStringAsync(INDEX_FILE, JSON.stringify(list));
             notifyListeners();
         } catch (err) {
             console.warn('[LocalVaultService] Persist index error:', err);
@@ -424,23 +473,24 @@ export const LocalVaultService = {
     },
 
     /**
-     * Save/update the offline media catalog in AsyncStorage
+     * Save/update the offline media catalog to file-based JSON (no 2MB Android AsyncStorage limit)
      */
     async saveOfflineCatalog(items, stats = null) {
         if (!Array.isArray(items) || items.length === 0) return;
         try {
-            const existingRaw = await AsyncStorage.getItem(CATALOG_KEY);
             let mergedMap = new Map();
-            if (existingRaw) {
-                try {
+            try {
+                const catInfo = await FileSystemLegacy.getInfoAsync(CATALOG_FILE);
+                if (catInfo.exists) {
+                    const existingRaw = await FileSystemLegacy.readAsStringAsync(CATALOG_FILE);
                     const parsed = JSON.parse(existingRaw);
                     if (Array.isArray(parsed)) {
                         parsed.forEach((it) => {
                             if (it && it.id) mergedMap.set(String(it.id), it);
                         });
                     }
-                } catch (e) {}
-            }
+                }
+            } catch (e) {}
 
             items.forEach((it) => {
                 if (it && it.id) {
@@ -449,10 +499,10 @@ export const LocalVaultService = {
             });
 
             const mergedList = Array.from(mergedMap.values());
-            await AsyncStorage.setItem(CATALOG_KEY, JSON.stringify(mergedList));
+            await FileSystemLegacy.writeAsStringAsync(CATALOG_FILE, JSON.stringify(mergedList));
 
             if (stats) {
-                await AsyncStorage.setItem(STATS_KEY, JSON.stringify(stats));
+                await AsyncStorage.setItem(STATS_KEY, JSON.stringify(stats)).catch(() => {});
             }
         } catch (err) {
             console.warn('[LocalVaultService] Failed to save offline catalog:', err);
@@ -516,11 +566,12 @@ export const LocalVaultService = {
             });
         });
 
-        // 2. Also include cached Google Drive catalog items (so all 3,000+ Drive items show immediately!)
+        // 2. Also include cached Google Drive catalog items from file-based JSON (no 2MB limit!)
         // Strictly ignore old gallery.bsmrlab.com placeholder entries without drive_file_id.
         try {
-            const rawCatalog = await AsyncStorage.getItem(CATALOG_KEY);
-            if (rawCatalog) {
+            const catInfo = await FileSystemLegacy.getInfoAsync(CATALOG_FILE);
+            if (catInfo.exists) {
+                const rawCatalog = await FileSystemLegacy.readAsStringAsync(CATALOG_FILE);
                 const parsed = JSON.parse(rawCatalog);
                 if (Array.isArray(parsed)) {
                     for (const it of parsed) {
