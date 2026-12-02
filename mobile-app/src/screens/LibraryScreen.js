@@ -1034,7 +1034,7 @@ export default function LibraryScreen({ route, navigation }) {
                                 ) : (
                                     <SecureImage
                                         source={item.thumbnail_url || item.stream_url}
-                                        mediaId={item.id}
+                                        mediaId={item}
                                         style={styles.itemImage}
                                         resizeMode="cover"
                                         showLoader={false}

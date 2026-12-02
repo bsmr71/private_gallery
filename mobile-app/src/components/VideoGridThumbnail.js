@@ -14,8 +14,8 @@ const inFlightExtractions = new Set();
 export default function VideoGridThumbnail({ item, style }) {
     const idStr = String(item?.id);
 
-    // 1. Instant 0ms synchronous check from Local Vault index
-    const localVaultThumb = LocalVaultService.getLocalThumbUri(item?.id);
+    // 1. Instant 0ms synchronous check from Local Vault index (supports id, drive_file_id & filename)
+    const localVaultThumb = LocalVaultService.getLocalThumbUri(item);
     const cachedMemThumb = localThumbMemoryCache.get(idStr);
 
     const [thumbUri, setThumbUri] = useState(localVaultThumb || cachedMemThumb || null);
@@ -43,7 +43,7 @@ export default function VideoGridThumbnail({ item, style }) {
 
             // Only perform native frame extraction if video is ALREADY downloaded locally (file://).
             // NEVER extract frames across remote HTTP streams during list scrolling!
-            const localVideoFile = LocalVaultService.getLocalUri(item.id);
+            const localVideoFile = LocalVaultService.getLocalUri(item);
             if (!localVideoFile || !localVideoFile.startsWith('file://')) {
                 return;
             }

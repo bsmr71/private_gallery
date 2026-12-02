@@ -1043,43 +1043,79 @@ export const LocalVaultService = {
         try {
             await this.init();
 
+            // Step 0: Direct Google Drive Pull FIRST (works 100% independently even if Laravel server returns 500 or omits drive_file_id!)
+            let directPulledCount = 0;
+            try {
+                const { GoogleDriveDirectService } = require('./googleDriveDirectService');
+                const gToken = await GoogleDriveDirectService.getValidAccessToken();
+                if (gToken && !albumId) {
+                    this._downloadProgress = {
+                        current: 0,
+                        total: 1,
+                        percentage: 5,
+                        activeFilename: 'Menghubungkan langsung ke Google Drive...',
+                    };
+                    onProgress && onProgress(this._downloadProgress);
+
+                    const { SyncService } = require('./syncService');
+                    if (SyncService?.pullMissingFromDrive) {
+                        const pullRes = await SyncService.pullMissingFromDrive({ silent: false });
+                        directPulledCount = pullRes?.pulledCount || 0;
+                    }
+                }
+            } catch (directPullErr) {
+                console.warn('[LocalVaultService] Direct Drive pull step warning:', directPullErr?.message || directPullErr);
+            }
+
+            // Clear stale expo-image placeholder cache so newly downloaded real local thumbnails show immediately
+            try {
+                const { Image: ExpoImage } = require('expo-image');
+                if (ExpoImage?.clearMemoryCache) await ExpoImage.clearMemoryCache();
+                if (directPulledCount > 0 && ExpoImage?.clearDiskCache) await ExpoImage.clearDiskCache();
+            } catch (cacheErr) {}
+
             let targetItems = items;
             if (!targetItems || targetItems.length === 0) {
-                const { ApiService } = require('./api');
-                let currentPage = 1;
-                let allFetched = [];
-                let hasMore = true;
+                try {
+                    const { ApiService } = require('./api');
+                    let currentPage = 1;
+                    let allFetched = [];
+                    let hasMore = true;
 
-                while (hasMore && !this._downloadCancelled) {
-                    const params = { all: 1, per_page: 2000, page: currentPage };
-                    if (albumId) params.album_id = albumId;
-                    const res = await ApiService.getMedia(params);
-                    if (res && res.success && Array.isArray(res.data)) {
-                        allFetched = allFetched.concat(res.data);
-                        const pag = res.pagination || res.meta;
-                        const hasNextPage = pag
-                            ? (Boolean(pag.has_more) || pag.current_page < pag.last_page)
-                            : false;
-                        if (hasNextPage && res.data.length > 0) {
-                            currentPage++;
+                    while (hasMore && !this._downloadCancelled) {
+                        const params = { all: 1, per_page: 2000, page: currentPage };
+                        if (albumId) params.album_id = albumId;
+                        const res = await ApiService.getMedia(params);
+                        if (res && res.success && Array.isArray(res.data)) {
+                            allFetched = allFetched.concat(res.data);
+                            const pag = res.pagination || res.meta;
+                            const hasNextPage = pag
+                                ? (Boolean(pag.has_more) || pag.current_page < pag.last_page)
+                                : false;
+                            if (hasNextPage && res.data.length > 0) {
+                                currentPage++;
+                            } else {
+                                hasMore = false;
+                            }
                         } else {
                             hasMore = false;
                         }
-                    } else {
-                        hasMore = false;
                     }
-                }
-                targetItems = allFetched;
-                if (targetItems.length > 0) {
-                    await this.saveOfflineCatalog(targetItems);
+                    targetItems = allFetched;
+                    if (targetItems.length > 0) {
+                        await this.saveOfflineCatalog(targetItems);
+                    }
+                } catch (apiErr) {
+                    // Server offline — use local catalog
+                    targetItems = await this.getOfflineMediaCatalog({ albumId });
                 }
             }
 
             const total = targetItems.length;
             if (total === 0) {
                 this._isDownloadingAll = false;
-                this._downloadProgress = { current: 0, total: 0, percentage: 100, activeFilename: '' };
-                onComplete && onComplete({ successCount: 0, total: 0, skippedCount: 0, cancelled: false });
+                this._downloadProgress = { current: directPulledCount, total: directPulledCount, percentage: 100, activeFilename: '' };
+                onComplete && onComplete({ successCount: directPulledCount, total: directPulledCount, skippedCount: 0, cancelled: false });
                 return;
             }
 

@@ -600,6 +600,8 @@ class MediaApiController extends Controller
             'is_favorite' => (bool)$m->is_favorite,
             'album_id' => $m->album_id,
             'album_name' => $m->album ? $m->album->name : null,
+            'drive_file_id' => $m->drive_file_id,
+            'thumb_drive_id' => $m->thumb_drive_id,
             'stream_url' => $streamUrl,
             'thumbnail_url' => $thumbUrl,
             'download_url' => $downloadUrl,
