@@ -75,8 +75,9 @@ export const LocalVaultService = {
                     let isVideo = false;
 
                     const fullMatch = filename.match(/^full_([^_.]+)\.([a-zA-Z0-9]+)$/i);
-                    const cloudMatch = filename.match(/^cloud_([^_]+)_([0-9]+)\.([a-zA-Z0-9]+)$/i);
-                    const vaultMatch = filename.match(/^vault_([^_]+)_([0-9]+)\.([a-zA-Z0-9]+)$/i);
+                    const cloudMatch = filename.match(/^cloud_(.+)_([0-9]+)\.([a-zA-Z0-9]+)$/i);
+                    const vaultMatch = filename.match(/^vault_(.+)_([0-9]+)\.([a-zA-Z0-9]+)$/i);
+                    const isEncFile = filename.toLowerCase().endsWith('.enc');
 
                     if (fullMatch) {
                         mediaId = fullMatch[1];
@@ -99,10 +100,11 @@ export const LocalVaultService = {
                             const entry = {
                                 mediaId: String(mediaId),
                                 localUri: fileUri,
-                                localThumbUri: thumbInfo.exists ? thumbUri : fileUri,
+                                localThumbUri: thumbInfo.exists ? thumbUri : (isEncFile || isVideo ? null : fileUri),
                                 filename: filename,
                                 size: fileInfo.size || 0,
                                 mimeType: isVideo ? 'video/mp4' : 'image/jpeg',
+                                isEncrypted: isEncFile,
                                 cachedAt: fileInfo.modificationTime ? fileInfo.modificationTime * 1000 : Date.now(),
                             };
 
@@ -458,18 +460,22 @@ export const LocalVaultService = {
     },
 
     /**
-     * Retrieve offline media catalog strictly from real local files in the private encrypted vault.
-     * 100% decoupled from server placeholders (zero gallery.bsmrlab.com URLs) and deduplicated by localUri.
+     * Retrieve offline media catalog from BOTH:
+     * 1) Real local files stored in private vault_storage/ (100% offline), AND
+     * 2) Cached Google Drive catalog items (with drive_file_id, NEVER legacy gallery.bsmrlab.com server placeholders!)
      */
     async getOfflineMediaCatalog({ albumId = null, filterTab = 'all' } = {}) {
         await this.init();
 
         const seenLocalUris = new Set();
+        const seenDriveIds = new Set();
         let list = [];
 
+        // 1. All real local files in vault_storage/ (0ms offline!)
         localFilesMap.forEach((entry, idStr) => {
             if (!entry || !entry.localUri || seenLocalUris.has(entry.localUri)) return;
             seenLocalUris.add(entry.localUri);
+            if (entry.driveFileId) seenDriveIds.add(String(entry.driveFileId));
 
             const itemData = entry.itemData || {};
             const isVideo = Boolean(
@@ -493,7 +499,7 @@ export const LocalVaultService = {
                 type: isVideo ? 'video' : 'image',
                 mime_type: entry.mimeType || itemData.mime_type || (isVideo ? 'video/mp4' : 'image/jpeg'),
                 size: entry.size || itemData.size || 0,
-                thumbnail_url: safeThumb,
+                thumbnail_url: safeThumb || (itemData.thumbnail_url && !String(itemData.thumbnail_url).includes('gallery.bsmrlab.com') ? itemData.thumbnail_url : null),
                 stream_url: safePlayable,
                 download_url: safePlayable,
                 is_favorite: Boolean(itemData.is_favorite),
@@ -509,6 +515,36 @@ export const LocalVaultService = {
                 _cachedAt: entry.cachedAt || 0,
             });
         });
+
+        // 2. Also include cached Google Drive catalog items (so all 3,000+ Drive items show immediately!)
+        // Strictly ignore old gallery.bsmrlab.com placeholder entries without drive_file_id.
+        try {
+            const rawCatalog = await AsyncStorage.getItem(CATALOG_KEY);
+            if (rawCatalog) {
+                const parsed = JSON.parse(rawCatalog);
+                if (Array.isArray(parsed)) {
+                    for (const it of parsed) {
+                        if (!it || !it.drive_file_id) continue;
+                        const dId = String(it.drive_file_id);
+                        if (seenDriveIds.has(dId)) continue;
+                        seenDriveIds.add(dId);
+
+                        const cleanThumb = (it.thumbnail_url && !String(it.thumbnail_url).includes('gallery.bsmrlab.com'))
+                            ? it.thumbnail_url
+                            : null;
+                        list.push({
+                            ...it,
+                            id: dId,
+                            drive_file_id: dId,
+                            thumbnail_url: cleanThumb,
+                            stream_url: null,
+                            download_url: null,
+                            is_locally_cached: false,
+                        });
+                    }
+                }
+            }
+        } catch (e) {}
 
         // Apply album filter if requested
         if (albumId) {

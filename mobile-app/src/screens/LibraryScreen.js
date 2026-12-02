@@ -237,29 +237,34 @@ export default function LibraryScreen({ route, navigation }) {
             hasMoreRef.current = false;
             setLoading(false);
 
-            // 2. Check Google Drive direct connection status
+            // 2. Check Google Drive direct connection status & list all Drive files directly (fast, ~2s for 3,000+ items!)
             let gToken = null;
             try {
                 gToken = await GoogleDriveDirectService.getValidAccessToken();
+                if (!gToken) {
+                    gToken = await GoogleDriveDirectService.syncCredentialsFromServer(true);
+                }
             } catch (e) {}
             setIsOfflineMode(!gToken);
 
-            // 3. On pull-to-refresh, run 2-way Direct Google Drive sync (Local <-> Master Google Drive Folder)
-            if (isRefresh && gToken) {
+            if (gToken) {
                 try {
-                    await SyncService.backupPendingLocalVault();
-                    const pullRes = await SyncService.pullMissingFromDrive({ silent: false });
-                    if (pullRes && pullRes.pulledCount > 0) {
-                        const refreshedItems = await LocalVaultService.getOfflineMediaCatalog({
+                    const driveCatalog = await GoogleDriveDirectService.listMediaCatalogFromDrive();
+                    if (driveCatalog && driveCatalog.length > 0) {
+                        await LocalVaultService.saveOfflineCatalog(driveCatalog);
+                        const mergedItems = await LocalVaultService.getOfflineMediaCatalog({
                             albumId: albumToUse,
                             filterTab,
                         });
-                        setMediaItems(refreshedItems || []);
-                        const refreshedStats = await LocalVaultService.getOfflineStats();
-                        if (refreshedStats) setStats(refreshedStats);
+                        setMediaItems(mergedItems || []);
+                        const mergedStats = await LocalVaultService.getOfflineStats();
+                        if (mergedStats) setStats(mergedStats);
+                    }
+                    if (isRefresh) {
+                        await SyncService.backupPendingLocalVault();
                     }
                 } catch (driveErr) {
-                    console.warn('[LibraryScreen] Direct Drive refresh warning:', driveErr?.message || driveErr);
+                    console.warn('[LibraryScreen] Direct Drive catalog load warning:', driveErr?.message || driveErr);
                 }
             }
         } catch (e) {

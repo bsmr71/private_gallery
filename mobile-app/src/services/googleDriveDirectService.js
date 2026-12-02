@@ -92,14 +92,14 @@ export const GoogleDriveDirectService = {
     },
 
     /**
-     * Get active access token (cached locally, or synced from server, or refreshed from Google)
+     * Get active access token (cached locally, or refreshed directly from Google, or one-time bootstrap)
      */
     async getValidAccessToken() {
         let token = await AsyncStorage.getItem(GDRIVE_KEYS.ACCESS_TOKEN);
-        if (!token) {
+        if (!token || token === 'direct_vault_session') {
             token = await this.refreshAccessTokenDirectly();
         }
-        return token;
+        return (token && token !== 'direct_vault_session') ? token : null;
     },
 
     /**
@@ -514,10 +514,13 @@ export const GoogleDriveDirectService = {
 
     /**
      * Recursively list all files inside the Google Drive vault folder and its subfolders.
-     * Used for 2-way sync (Drive -> Android local vault).
+     * Supports 3,000+ files quickly (pageSize=1000) and includes Google Drive native thumbnailLink.
      */
-    async listVaultFilesRecursive(maxFolders = 60) {
+    async listVaultFilesRecursive(maxFolders = 200) {
         let token = await this.getValidAccessToken();
+        if (!token) {
+            token = await this.syncCredentialsFromServer(true);
+        }
         if (!token) return [];
 
         const rootFolderId = await this.ensureVaultFolder(token);
@@ -535,7 +538,7 @@ export const GoogleDriveDirectService = {
             let pageToken = null;
             do {
                 const query = `'${curr.id}' in parents and trashed=false`;
-                let url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=nextPageToken,files(id,name,size,mimeType,createdTime)&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+                let url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=nextPageToken,files(id,name,size,mimeType,createdTime,thumbnailLink)&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true`;
                 if (pageToken) {
                     url += `&pageToken=${encodeURIComponent(pageToken)}`;
                 }
@@ -574,6 +577,7 @@ export const GoogleDriveDirectService = {
                             size: Number(f.size || 0),
                             mimeType: f.mimeType || 'application/octet-stream',
                             createdTime: f.createdTime || new Date().toISOString(),
+                            thumbnailLink: f.thumbnailLink || null,
                             folderId: curr.id,
                             folderName: curr.folderName,
                             folderPath: curr.folderPath,
@@ -586,6 +590,70 @@ export const GoogleDriveDirectService = {
         }
 
         return allFiles;
+    },
+
+    /**
+     * Build a complete gallery catalog directly from Google Drive (no Laravel server needed!).
+     * Returns all photos, videos, and encrypted .enc files across root + all subfolders.
+     */
+    async listMediaCatalogFromDrive() {
+        const files = await this.listVaultFilesRecursive();
+        if (!files || files.length === 0) return [];
+
+        const thumbByBase = new Map();
+        for (const f of files) {
+            const name = f.name || '';
+            if (name.startsWith('thumb_')) {
+                const base = name.replace(/^thumb_/, '').replace(/\.[^.]+$/, '');
+                thumbByBase.set(base, f);
+            }
+        }
+
+        const mediaExts = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'heif', 'bmp', 'mp4', 'mov', 'm4v', '3gp', 'mkv', 'webm', 'avi'];
+        const videoExts = ['mp4', 'mov', 'm4v', '3gp', 'mkv', 'webm', 'avi'];
+        const catalog = [];
+
+        for (const f of files) {
+            const name = f.name || '';
+            if (!f.id || !name || name === '.nomedia' || name.endsWith('.meta') || name.startsWith('thumb_')) {
+                continue;
+            }
+
+            const isEnc = name.endsWith('.enc');
+            const cleanName = isEnc ? name.slice(0, -4) : name;
+            const ext = cleanName.includes('.') ? cleanName.split('.').pop().toLowerCase() : '';
+            const isMedia = isEnc || mediaExts.includes(ext) ||
+                (f.mimeType && (f.mimeType.startsWith('image/') || f.mimeType.startsWith('video/')));
+            if (!isMedia) continue;
+
+            const isVideo = videoExts.includes(ext) || (f.mimeType && f.mimeType.startsWith('video/'));
+            const base = cleanName.replace(/\.[^.]+$/, '');
+            const pairedThumb = thumbByBase.get(base);
+            const albumName = f.folderName || null;
+
+            catalog.push({
+                id: String(f.id),
+                drive_file_id: String(f.id),
+                thumb_drive_id: pairedThumb ? String(pairedThumb.id) : null,
+                title: base || name,
+                original_filename: name,
+                type: isVideo ? 'video' : 'image',
+                mime_type: (f.mimeType && f.mimeType !== 'application/octet-stream')
+                    ? f.mimeType
+                    : (isVideo ? 'video/mp4' : 'image/jpeg'),
+                size: f.size || 0,
+                thumbnail_url: (pairedThumb && pairedThumb.thumbnailLink) || f.thumbnailLink || null,
+                stream_url: null,
+                download_url: null,
+                is_encrypted: isEnc,
+                album_id: albumName ? `local_${albumName.toLowerCase()}` : null,
+                album_name: albumName,
+                created_at: f.createdTime || new Date().toISOString(),
+                is_favorite: false,
+            });
+        }
+
+        return catalog;
     },
 
     /**
