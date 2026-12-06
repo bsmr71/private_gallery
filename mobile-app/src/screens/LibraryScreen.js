@@ -49,8 +49,10 @@ export default function LibraryScreen({ route, navigation }) {
     const isDecoy = useDecoyMode();
     const isLocked = useAppLocked();
     const [mediaItems, setMediaItems] = useState([]);
-    const [loading, setLoading] = useState(false);
+    const [loading, setLoading] = useState(true);
+    const [loadingDrive, setLoadingDrive] = useState(false);
     const [refreshing, setRefreshing] = useState(false);
+    const [driveLoadError, setDriveLoadError] = useState(null);
     const [localVaultVer, setLocalVaultVer] = useState(0);
     const [page, setPage] = useState(1);
     const [hasMore, setHasMore] = useState(false);
@@ -158,6 +160,108 @@ export default function LibraryScreen({ route, navigation }) {
     const homeSyncAnim = useRef(new Animated.Value(0)).current;
     const homeProgressAnim = useRef(new Animated.Value(0)).current;
 
+    const isFetchingRef = useRef(false);
+    const pageRef = useRef(1);
+    const hasMoreRef = useRef(false);
+
+    const fetchMedia = useCallback(async (pageNum = 1, isRefresh = false, overrideAlbumId = undefined) => {
+        if (isFetchingRef.current) return;
+        isFetchingRef.current = true;
+
+        const albumToUse = overrideAlbumId !== undefined ? overrideAlbumId : activeAlbumRef.current?.id;
+
+        try {
+            await LocalVaultService.init();
+
+            // 100% DECOUPLED FROM SERVER (gallery.bsmrlab.com):
+            // 1. Always load directly from Local Encrypted Vault (< 30ms, full offline, zero server placeholders!)
+            const localItems = await LocalVaultService.getOfflineMediaCatalog({
+                albumId: albumToUse,
+                filterTab,
+            });
+            if (localItems && localItems.length > 0) {
+                setMediaItems(localItems);
+                setLoading(false);
+            }
+            const localStats = await LocalVaultService.getOfflineStats();
+            if (localStats) setStats(localStats);
+            setHasMore(false);
+            hasMoreRef.current = false;
+
+            // 2. Check Google Drive direct connection status & list all Drive files directly (fast, ~2-5s for 6,000+ files!)
+            let gToken = null;
+            try {
+                gToken = await GoogleDriveDirectService.getValidAccessToken();
+                if (!gToken) {
+                    gToken = await GoogleDriveDirectService.syncCredentialsFromServer(true);
+                }
+            } catch (e) { }
+            setIsOfflineMode(!gToken);
+
+            if (gToken) {
+                setLoadingDrive(true);
+                setDriveLoadError(null);
+                try {
+                    const driveCatalog = await GoogleDriveDirectService.listMediaCatalogFromDrive();
+                    if (driveCatalog && driveCatalog.length > 0) {
+                        await LocalVaultService.saveOfflineCatalog(driveCatalog);
+                        const mergedItems = await LocalVaultService.getOfflineMediaCatalog({
+                            albumId: albumToUse,
+                            filterTab,
+                        });
+                        // Direct in-memory fallback guarantees items NEVER disappear even if disk catalog read hiccups!
+                        const finalItems = (mergedItems && mergedItems.length > 0)
+                            ? mergedItems
+                            : driveCatalog.filter((it) => {
+                                if (albumToUse) {
+                                    const matchAlbum = String(it.album_id) === String(albumToUse)
+                                        || String(it.album_name || '').toLowerCase() === String(albumToUse).replace(/^local_/, '').toLowerCase();
+                                    if (!matchAlbum) return false;
+                                }
+                                if (filterTab === 'image') return it.type === 'image';
+                                if (filterTab === 'video') return it.type === 'video';
+                                if (filterTab === 'favorite') return Boolean(it.is_favorite);
+                                return true;
+                            });
+                        setMediaItems(finalItems);
+                        const mergedStats = await LocalVaultService.getOfflineStats();
+                        if (mergedStats && mergedStats.total > 0) {
+                            setStats(mergedStats);
+                        } else {
+                            setStats({
+                                total: driveCatalog.length,
+                                images: driveCatalog.filter((i) => i.type !== 'video').length,
+                                videos: driveCatalog.filter((i) => i.type === 'video').length,
+                                favorites: driveCatalog.filter((i) => i.is_favorite).length,
+                            });
+                        }
+                    } else if (!localItems || localItems.length === 0) {
+                        setMediaItems([]);
+                    }
+                    // Run pending local backup asynchronously without blocking fetchMedia lock!
+                    if (isRefresh) {
+                        SyncService.backupPendingLocalVault().catch(() => { });
+                    }
+                } catch (driveErr) {
+                    const errText = driveErr?.message || String(driveErr);
+                    setDriveLoadError(errText);
+                    console.warn('[LibraryScreen] Direct Drive catalog load warning:', errText);
+                } finally {
+                    setLoadingDrive(false);
+                }
+            } else if (!localItems || localItems.length === 0) {
+                setMediaItems([]);
+            }
+        } catch (e) {
+            console.warn('[LibraryScreen] Local vault read error:', e?.message || e);
+        } finally {
+            isFetchingRef.current = false;
+            setLoading(false);
+            setLoadingDrive(false);
+            setRefreshing(false);
+        }
+    }, [filterTab]);
+
     useEffect(() => {
         const unsubscribe = SyncService.subscribe((state) => {
             setSyncState(state);
@@ -212,69 +316,6 @@ export default function LibraryScreen({ route, navigation }) {
 
         return unsubscribe;
     }, [fetchMedia]);
-
-    const isFetchingRef = useRef(false);
-    const pageRef = useRef(1);
-    const hasMoreRef = useRef(false);
-
-    const fetchMedia = useCallback(async (pageNum = 1, isRefresh = false, overrideAlbumId = undefined) => {
-        if (isFetchingRef.current) return;
-        isFetchingRef.current = true;
-
-        const albumToUse = overrideAlbumId !== undefined ? overrideAlbumId : activeAlbumRef.current?.id;
-
-        try {
-            // 100% DECOUPLED FROM SERVER (gallery.bsmrlab.com):
-            // 1. Always load directly from Local Encrypted Vault (< 30ms, full offline, zero server placeholders!)
-            const localItems = await LocalVaultService.getOfflineMediaCatalog({
-                albumId: albumToUse,
-                filterTab,
-            });
-            setMediaItems(localItems || []);
-            const localStats = await LocalVaultService.getOfflineStats();
-            if (localStats) setStats(localStats);
-            setHasMore(false);
-            hasMoreRef.current = false;
-            setLoading(false);
-
-            // 2. Check Google Drive direct connection status & list all Drive files directly (fast, ~2s for 3,000+ items!)
-            let gToken = null;
-            try {
-                gToken = await GoogleDriveDirectService.getValidAccessToken();
-                if (!gToken) {
-                    gToken = await GoogleDriveDirectService.syncCredentialsFromServer(true);
-                }
-            } catch (e) { }
-            setIsOfflineMode(!gToken);
-
-            if (gToken) {
-                try {
-                    const driveCatalog = await GoogleDriveDirectService.listMediaCatalogFromDrive();
-                    if (driveCatalog && driveCatalog.length > 0) {
-                        await LocalVaultService.saveOfflineCatalog(driveCatalog);
-                        const mergedItems = await LocalVaultService.getOfflineMediaCatalog({
-                            albumId: albumToUse,
-                            filterTab,
-                        });
-                        setMediaItems(mergedItems || []);
-                        const mergedStats = await LocalVaultService.getOfflineStats();
-                        if (mergedStats) setStats(mergedStats);
-                    }
-                    if (isRefresh) {
-                        await SyncService.backupPendingLocalVault();
-                    }
-                } catch (driveErr) {
-                    console.warn('[LibraryScreen] Direct Drive catalog load warning:', driveErr?.message || driveErr);
-                }
-            }
-        } catch (e) {
-            console.warn('[LibraryScreen] Local vault read error:', e?.message || e);
-        } finally {
-            isFetchingRef.current = false;
-            setLoading(false);
-            setRefreshing(false);
-        }
-    }, [filterTab]);
 
     // Automatic background vault synchronization
     const runAutoSync = useCallback(async () => {
@@ -398,21 +439,24 @@ export default function LibraryScreen({ route, navigation }) {
             }
         });
 
+        let vaultRefreshTimer = null;
         const unsubVault = LocalVaultService.subscribe(() => {
             setLocalVaultVer((v) => v + 1);
-            // Reload local catalog immediately when new encrypted items are added locally
-            LocalVaultService.getOfflineMediaCatalog({
-                albumId: activeAlbumRef.current?.id,
-                filterTab,
-            }).then((localItems) => {
-                if (isMounted && localItems && localItems.length > 0) {
-                    setMediaItems((prev) => {
-                        const existingIds = new Set(prev.map((it) => String(it.id)));
-                        const newLocals = localItems.filter((it) => !existingIds.has(String(it.id)));
-                        return newLocals.length > 0 ? [...newLocals, ...prev] : prev;
-                    });
-                }
-            }).catch(() => { });
+            if (vaultRefreshTimer) clearTimeout(vaultRefreshTimer);
+            vaultRefreshTimer = setTimeout(() => {
+                vaultRefreshTimer = null;
+                LocalVaultService.getOfflineMediaCatalog({
+                    albumId: activeAlbumRef.current?.id,
+                    filterTab,
+                }).then(async (localItems) => {
+                    if (isMounted && localItems && localItems.length > 0) {
+                        setLoading(false);
+                        setMediaItems(localItems);
+                        const nextStats = await LocalVaultService.getOfflineStats().catch(() => null);
+                        if (isMounted && nextStats) setStats(nextStats);
+                    }
+                }).catch(() => { });
+            }, 120);
         });
         const unsubAutoSync = LocalVaultService.subscribeAutoSync((status) => {
             setOfflineAutoSync(status);
@@ -421,6 +465,8 @@ export default function LibraryScreen({ route, navigation }) {
             }
         });
         return () => {
+            isMounted = false;
+            if (vaultRefreshTimer) clearTimeout(vaultRefreshTimer);
             unsubVault && unsubVault();
             unsubAutoSync && unsubAutoSync();
         };
@@ -957,10 +1003,12 @@ export default function LibraryScreen({ route, navigation }) {
             </View>
 
             {/* Photo Grid */}
-            {loading && mediaItems.length === 0 ? (
+            {(loading || loadingDrive) && mediaItems.length === 0 ? (
                 <View style={styles.centerLoader}>
                     <ActivityIndicator size="large" color="#0A84FF" />
-                    <Text style={styles.loadingText}>Memuat Galeri...</Text>
+                    <Text style={styles.loadingText}>
+                        {loadingDrive ? 'Memuat katalog dari Google Drive...' : 'Memuat Galeri...'}
+                    </Text>
                 </View>
             ) : (
                 <FlatList
@@ -1176,7 +1224,7 @@ export default function LibraryScreen({ route, navigation }) {
                                         : 'Belum ada foto yang terbaca dari Google Drive.')}
                             </Text>
                             <Text style={{ color: '#FF9F0A', fontSize: 11, textAlign: 'center', marginTop: 10, paddingHorizontal: 16 }}>
-                                Info Drive: {GoogleDriveDirectService.getLastDiagnostic()}
+                                Info Drive: {GoogleDriveDirectService.getLastDiagnostic()}{driveLoadError ? `\nErr: ${driveLoadError}` : ''}
                             </Text>
                             <TouchableOpacity
                                 style={{

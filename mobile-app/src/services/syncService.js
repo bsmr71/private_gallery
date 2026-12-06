@@ -991,6 +991,14 @@ export const SyncService = {
                 return { pulledCount: 0 };
             }
 
+            // Immediately populate offline gallery catalog from the Drive listing so UI never stays empty!
+            try {
+                const catalog = GoogleDriveDirectService.buildMediaCatalogFromFiles(driveFiles);
+                if (catalog && catalog.length > 0) {
+                    await LocalVaultService.saveOfflineCatalog(catalog);
+                }
+            } catch (catSyncErr) { }
+
             const metaFiles = [];
             const encByBase = new Map();
             const thumbByBase = new Map();

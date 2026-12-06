@@ -28,8 +28,16 @@ const SECURE_KEY_MAP = {
     [GDRIVE_KEYS.MASTER_FOLDER_ID]: 'gdrive_master_folder_id',
 };
 
+const secretCache = new Map();
+const inFlightSecretReads = new Map();
+
 async function setDriveSecret(storageKey, value) {
     const secKey = SECURE_KEY_MAP[storageKey];
+    if (value === null || value === undefined) {
+        secretCache.delete(storageKey);
+    } else {
+        secretCache.set(storageKey, String(value));
+    }
     if (secKey) {
         await CryptoService.secureSet(secKey, value);
     }
@@ -38,26 +46,54 @@ async function setDriveSecret(storageKey, value) {
     } else if (!secKey) {
         await AsyncStorage.setItem(storageKey, String(value)).catch(() => { });
     } else {
-        // Clear legacy plaintext AsyncStorage copy once mirrored into Android Keystore
-        await AsyncStorage.removeItem(storageKey).catch(() => { });
+        // Clear legacy plaintext AsyncStorage copy ONLY after verifying Keystore persisted it
+        const verified = await CryptoService.secureGet(secKey).catch(() => null);
+        if (verified) {
+            await AsyncStorage.removeItem(storageKey).catch(() => { });
+        }
     }
 }
 
 async function getDriveSecret(storageKey) {
-    const secKey = SECURE_KEY_MAP[storageKey];
-    if (secKey) {
-        const ksVal = await CryptoService.secureGet(secKey);
-        if (ksVal) return ksVal;
-        // Transparent one-time migration from legacy AsyncStorage -> Android Keystore
-        const legacy = await AsyncStorage.getItem(storageKey).catch(() => null);
-        if (legacy) {
-            await CryptoService.secureSet(secKey, legacy);
-            await AsyncStorage.removeItem(storageKey).catch(() => { });
-            return legacy;
-        }
-        return null;
+    if (secretCache.has(storageKey)) {
+        return secretCache.get(storageKey);
     }
-    return await AsyncStorage.getItem(storageKey).catch(() => null);
+    if (inFlightSecretReads.has(storageKey)) {
+        return await inFlightSecretReads.get(storageKey);
+    }
+
+    const readPromise = (async () => {
+        try {
+            const secKey = SECURE_KEY_MAP[storageKey];
+            if (secKey) {
+                const ksVal = await CryptoService.secureGet(secKey);
+                if (ksVal) {
+                    secretCache.set(storageKey, ksVal);
+                    return ksVal;
+                }
+                // Serialized one-time migration from legacy AsyncStorage -> Android Keystore
+                const legacy = await AsyncStorage.getItem(storageKey).catch(() => null);
+                if (legacy) {
+                    secretCache.set(storageKey, legacy);
+                    await CryptoService.secureSet(secKey, legacy);
+                    const verified = await CryptoService.secureGet(secKey).catch(() => null);
+                    if (verified) {
+                        await AsyncStorage.removeItem(storageKey).catch(() => { });
+                    }
+                    return legacy;
+                }
+                return null;
+            }
+            const val = await AsyncStorage.getItem(storageKey).catch(() => null);
+            if (val) secretCache.set(storageKey, val);
+            return val;
+        } finally {
+            inFlightSecretReads.delete(storageKey);
+        }
+    })();
+
+    inFlightSecretReads.set(storageKey, readPromise);
+    return await readPromise;
 }
 
 const DEFAULT_FOLDER_NAME = 'MediaGalleryEncrypted';
@@ -810,33 +846,33 @@ export const GoogleDriveDirectService = {
     },
 
     /**
-     * Build a complete gallery catalog directly from Google Drive (no Laravel server needed!).
-     * Returns all photos, videos, and encrypted .enc files across root + all subfolders.
+     * Pure helper: convert raw Drive file list into Lumina gallery catalog items.
      */
-    async listMediaCatalogFromDrive() {
-        const files = await this.listVaultFilesRecursive();
-        if (!files || files.length === 0) return [];
+    buildMediaCatalogFromFiles(files) {
+        if (!Array.isArray(files) || files.length === 0) return [];
 
         const thumbByBase = new Map();
         for (const f of files) {
             const name = f.name || '';
-            if (name.startsWith('thumb_')) {
-                const base = name.replace(/^thumb_/, '').replace(/\.[^.]+$/, '');
+            const lower = name.toLowerCase();
+            if (lower.startsWith('thumb_')) {
+                const base = name.replace(/^thumb_/i, '').replace(/\.enc$/i, '').replace(/\.[^.]+$/, '');
                 thumbByBase.set(base, f);
             }
         }
 
-        const mediaExts = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'heif', 'bmp', 'mp4', 'mov', 'm4v', '3gp', 'mkv', 'webm', 'avi'];
+        const mediaExts = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'heif', 'bmp', 'dng', 'mp4', 'mov', 'm4v', '3gp', 'mkv', 'webm', 'avi'];
         const videoExts = ['mp4', 'mov', 'm4v', '3gp', 'mkv', 'webm', 'avi'];
         const catalog = [];
 
         for (const f of files) {
             const name = f.name || '';
-            if (!f.id || !name || name === '.nomedia' || name.endsWith('.meta') || name.startsWith('thumb_')) {
+            const lower = name.toLowerCase();
+            if (!f.id || !name || lower === '.nomedia' || lower.endsWith('.meta') || lower.startsWith('thumb_')) {
                 continue;
             }
 
-            const isEnc = name.endsWith('.enc');
+            const isEnc = lower.endsWith('.enc');
             const cleanName = isEnc ? name.slice(0, -4) : name;
             const ext = cleanName.includes('.') ? cleanName.split('.').pop().toLowerCase() : '';
             const isMedia = isEnc || mediaExts.includes(ext) ||
@@ -852,6 +888,7 @@ export const GoogleDriveDirectService = {
                 id: String(f.id),
                 drive_file_id: String(f.id),
                 thumb_drive_id: pairedThumb ? String(pairedThumb.id) : null,
+                thumb_is_encrypted: Boolean(pairedThumb && String(pairedThumb.name || '').toLowerCase().endsWith('.enc')),
                 title: base || name,
                 original_filename: name,
                 type: isVideo ? 'video' : 'image',
@@ -870,6 +907,24 @@ export const GoogleDriveDirectService = {
             });
         }
 
+        return catalog;
+    },
+
+    /**
+     * Build a complete gallery catalog directly from Google Drive (no Laravel server needed!).
+     * Returns all photos, videos, and encrypted .enc files across root + all subfolders.
+     */
+    async listMediaCatalogFromDrive() {
+        const files = await this.listVaultFilesRecursive();
+        if (!files || files.length === 0) return [];
+
+        const catalog = this.buildMediaCatalogFromFiles(files);
+        if (catalog.length === 0 && files.length > 0) {
+            const sample = files.slice(0, 3).map((f) => f.name).join(', ');
+            _lastDiagnostic = `${_lastDiagnostic} • 0 media dikenali (contoh: ${sample})`;
+        } else {
+            _lastDiagnostic = `${_lastDiagnostic} → ${catalog.length} media siap tampil`;
+        }
         return catalog;
     },
 

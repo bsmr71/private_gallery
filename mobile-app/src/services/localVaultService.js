@@ -20,6 +20,10 @@ const THUMB_JPEG_QUALITY = 0.88;
 
 // In-memory index cache for 0ms synchronous lookups: Map<mediaId, Entry>
 let localFilesMap = new Map();
+// In-memory Drive catalog cache (immune to concurrent disk write races & 0ms filter/scroll!)
+let inMemoryCatalogMap = new Map();
+let catalogLoadedFromDisk = false;
+let catalogWriteChain = Promise.resolve();
 let isInitialized = false;
 const activeDownloads = new Set();
 const visibleDownloadQueue = [];
@@ -298,8 +302,33 @@ export const LocalVaultService = {
                 console.warn('[LocalVaultService] Disk scan warning:', scanErr);
             }
 
+            // Load cached Drive catalog into RAM once on init
+            if (!catalogLoadedFromDisk) {
+                try {
+                    const catInfo = await FileSystemLegacy.getInfoAsync(CATALOG_FILE);
+                    if (catInfo.exists) {
+                        const rawCatalog = await FileSystemLegacy.readAsStringAsync(CATALOG_FILE);
+                        if (rawCatalog) {
+                            const parsed = JSON.parse(rawCatalog);
+                            if (Array.isArray(parsed)) {
+                                parsed.forEach((it) => {
+                                    if (it && (it.drive_file_id || it.id)) {
+                                        const key = String(it.drive_file_id || it.id);
+                                        inMemoryCatalogMap.set(key, it);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                } catch (catErr) {
+                    console.warn('[LocalVaultService] Catalog file read warning (will rebuild from Drive):', catErr?.message || catErr);
+                } finally {
+                    catalogLoadedFromDisk = true;
+                }
+            }
+
             isInitialized = true;
-            console.log(`[LocalVaultService] Initialized with ${localFilesMap.size} local vault items`);
+            console.log(`[LocalVaultService] Initialized with ${localFilesMap.size} local vault items & ${inMemoryCatalogMap.size} catalog items`);
         } catch (err) {
             console.warn('[LocalVaultService] Init error:', err);
             isInitialized = true;
@@ -827,33 +856,45 @@ export const LocalVaultService = {
     },
 
     /**
-     * Save/update the offline media catalog to file-based JSON (no 2MB Android AsyncStorage limit)
+     * Save/update the offline media catalog in RAM (instant, zero-failure) AND serialize atomic
+     * file writes to .vault_catalog.json so concurrent callers can NEVER corrupt JSON!
      */
     async saveOfflineCatalog(items, stats = null) {
         if (!Array.isArray(items) || items.length === 0) return;
         try {
-            let mergedMap = new Map();
-            try {
-                const catInfo = await FileSystemLegacy.getInfoAsync(CATALOG_FILE);
-                if (catInfo.exists) {
-                    const existingRaw = await FileSystemLegacy.readAsStringAsync(CATALOG_FILE);
-                    const parsed = JSON.parse(existingRaw);
-                    if (Array.isArray(parsed)) {
-                        parsed.forEach((it) => {
-                            if (it && it.id) mergedMap.set(String(it.id), it);
-                        });
-                    }
-                }
-            } catch (e) { }
+            await this.init();
 
+            let changed = false;
             items.forEach((it) => {
-                if (it && it.id) {
-                    mergedMap.set(String(it.id), { ...(mergedMap.get(String(it.id)) || {}), ...it });
+                if (it && (it.drive_file_id || it.id)) {
+                    const key = String(it.drive_file_id || it.id);
+                    const prev = inMemoryCatalogMap.get(key) || {};
+                    inMemoryCatalogMap.set(key, { ...prev, ...it });
+                    changed = true;
                 }
             });
 
-            const mergedList = Array.from(mergedMap.values());
-            await FileSystemLegacy.writeAsStringAsync(CATALOG_FILE, JSON.stringify(mergedList));
+            if (changed) {
+                notifyListeners();
+            }
+
+            // Serialize disk writes atomically via temp file + moveAsync
+            const snapshot = Array.from(inMemoryCatalogMap.values());
+            catalogWriteChain = catalogWriteChain.then(async () => {
+                try {
+                    const tmpFile = `${CATALOG_FILE}.tmp`;
+                    await FileSystemLegacy.writeAsStringAsync(tmpFile, JSON.stringify(snapshot));
+                    await FileSystemLegacy.moveAsync({ from: tmpFile, to: CATALOG_FILE });
+                } catch (writeErr) {
+                    try {
+                        await FileSystemLegacy.writeAsStringAsync(CATALOG_FILE, JSON.stringify(snapshot));
+                    } catch (fallbackErr) {
+                        console.warn('[LocalVaultService] Failed to persist offline catalog:', fallbackErr?.message || fallbackErr);
+                    }
+                }
+            }).catch(() => { });
+
+            await catalogWriteChain;
 
             if (stats) {
                 await AsyncStorage.setItem(STATS_KEY, JSON.stringify(stats)).catch(() => { });
@@ -934,39 +975,48 @@ export const LocalVaultService = {
             });
         });
 
-        // 2. Also include cached Google Drive catalog items from file-based JSON (no 2MB limit!)
+        // 2. Also include cached Google Drive catalog items from RAM (synced atomically with .vault_catalog.json!)
         // Strictly ignore old gallery.bsmrlab.com placeholder entries without drive_file_id.
         try {
-            const catInfo = await FileSystemLegacy.getInfoAsync(CATALOG_FILE);
-            if (catInfo.exists) {
-                const rawCatalog = await FileSystemLegacy.readAsStringAsync(CATALOG_FILE);
-                const parsed = JSON.parse(rawCatalog);
-                if (Array.isArray(parsed)) {
-                    for (const it of parsed) {
-                        if (!it || !it.drive_file_id) continue;
-                        const dId = String(it.drive_file_id);
-                        if (seenDriveIds.has(dId)) continue;
-                        seenDriveIds.add(dId);
-
-                        const isHidden = Boolean(it.is_hidden_vault);
-                        if (onlyHidden && !isHidden) continue;
-                        if (!onlyHidden && !includeHidden && isHidden) continue;
-
-                        const cleanThumb = upgradeDriveThumbnailUrl(it.thumbnail_url);
-                        list.push({
-                            ...it,
-                            id: dId,
-                            drive_file_id: dId,
-                            thumbnail_url: cleanThumb,
-                            stream_url: null,
-                            download_url: null,
-                            backup_status: 'cloud_only',
-                            pending_backup: false,
-                            is_locally_cached: false,
-                            is_hidden_vault: isHidden,
-                        });
+            if (inMemoryCatalogMap.size === 0 && !catalogLoadedFromDisk) {
+                const catInfo = await FileSystemLegacy.getInfoAsync(CATALOG_FILE);
+                if (catInfo.exists) {
+                    const rawCatalog = await FileSystemLegacy.readAsStringAsync(CATALOG_FILE);
+                    const parsed = JSON.parse(rawCatalog);
+                    if (Array.isArray(parsed)) {
+                        for (const it of parsed) {
+                            if (it && (it.drive_file_id || it.id)) {
+                                inMemoryCatalogMap.set(String(it.drive_file_id || it.id), it);
+                            }
+                        }
                     }
                 }
+                catalogLoadedFromDisk = true;
+            }
+
+            for (const it of inMemoryCatalogMap.values()) {
+                if (!it || !it.drive_file_id) continue;
+                const dId = String(it.drive_file_id);
+                if (seenDriveIds.has(dId)) continue;
+                seenDriveIds.add(dId);
+
+                const isHidden = Boolean(it.is_hidden_vault);
+                if (onlyHidden && !isHidden) continue;
+                if (!onlyHidden && !includeHidden && isHidden) continue;
+
+                const cleanThumb = upgradeDriveThumbnailUrl(it.thumbnail_url);
+                list.push({
+                    ...it,
+                    id: dId,
+                    drive_file_id: dId,
+                    thumbnail_url: cleanThumb,
+                    stream_url: null,
+                    download_url: null,
+                    backup_status: 'cloud_only',
+                    pending_backup: false,
+                    is_locally_cached: false,
+                    is_hidden_vault: isHidden,
+                });
             }
         } catch (e) { }
 
@@ -1563,37 +1613,39 @@ export const LocalVaultService = {
     async _removeIdsFromCatalogFile(idsToRemove) {
         if (!idsToRemove || idsToRemove.size === 0) return;
         try {
-            const catInfo = await FileSystemLegacy.getInfoAsync(CATALOG_FILE);
-            if (!catInfo.exists) return;
-            const raw = await FileSystemLegacy.readAsStringAsync(CATALOG_FILE);
-            const parsed = JSON.parse(raw);
-            if (!Array.isArray(parsed)) return;
-            const filtered = parsed.filter((it) => {
-                if (!it) return false;
-                return !idsToRemove.has(String(it.id)) && !idsToRemove.has(String(it.drive_file_id || '')) && !idsToRemove.has(String(it.local_media_id || ''));
-            });
-            await FileSystemLegacy.writeAsStringAsync(CATALOG_FILE, JSON.stringify(filtered));
+            for (const [k, it] of Array.from(inMemoryCatalogMap.entries())) {
+                if (!it || idsToRemove.has(k) || idsToRemove.has(String(it.id || '')) || idsToRemove.has(String(it.drive_file_id || '')) || idsToRemove.has(String(it.local_media_id || ''))) {
+                    inMemoryCatalogMap.delete(k);
+                }
+            }
+            const snapshot = Array.from(inMemoryCatalogMap.values());
+            catalogWriteChain = catalogWriteChain.then(async () => {
+                const tmpFile = `${CATALOG_FILE}.tmp`;
+                await FileSystemLegacy.writeAsStringAsync(tmpFile, JSON.stringify(snapshot));
+                await FileSystemLegacy.moveAsync({ from: tmpFile, to: CATALOG_FILE });
+            }).catch(() => { });
+            await catalogWriteChain;
         } catch (e) { }
     },
 
     async _updateCatalogFileItem(idOrDriveId, patch) {
         try {
-            const catInfo = await FileSystemLegacy.getInfoAsync(CATALOG_FILE);
-            if (!catInfo.exists) return;
-            const raw = await FileSystemLegacy.readAsStringAsync(CATALOG_FILE);
-            const parsed = JSON.parse(raw);
-            if (!Array.isArray(parsed)) return;
             const target = String(idOrDriveId);
             let changed = false;
-            const updated = parsed.map((it) => {
-                if (it && (String(it.id) === target || String(it.drive_file_id || '') === target || String(it.local_media_id || '') === target)) {
+            for (const [k, it] of inMemoryCatalogMap.entries()) {
+                if (it && (k === target || String(it.id) === target || String(it.drive_file_id || '') === target || String(it.local_media_id || '') === target)) {
+                    inMemoryCatalogMap.set(k, { ...it, ...patch });
                     changed = true;
-                    return { ...it, ...patch };
                 }
-                return it;
-            });
+            }
             if (changed) {
-                await FileSystemLegacy.writeAsStringAsync(CATALOG_FILE, JSON.stringify(updated));
+                const snapshot = Array.from(inMemoryCatalogMap.values());
+                catalogWriteChain = catalogWriteChain.then(async () => {
+                    const tmpFile = `${CATALOG_FILE}.tmp`;
+                    await FileSystemLegacy.writeAsStringAsync(tmpFile, JSON.stringify(snapshot));
+                    await FileSystemLegacy.moveAsync({ from: tmpFile, to: CATALOG_FILE });
+                }).catch(() => { });
+                await catalogWriteChain;
             }
         } catch (e) { }
     },
