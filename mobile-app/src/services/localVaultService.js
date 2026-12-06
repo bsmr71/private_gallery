@@ -372,7 +372,9 @@ export const LocalVaultService = {
             if (!cacheDir) return 0;
             const files = await FileSystemLegacy.readDirectoryAsync(cacheDir);
             let wiped = 0;
-            const prefixes = ['transient_play_', 'thumb_dec_', 'export_', 'vid_dl_', 'sync_stg_', 'dl_gd_', 'dl_srv_'];
+            const prefixes = this._isDownloadingAll
+                ? ['transient_play_', 'export_', 'vid_dl_']
+                : ['transient_play_', 'thumb_dec_', 'export_', 'vid_dl_', 'sync_stg_', 'dl_gd_', 'dl_srv_'];
             for (const f of files) {
                 if (prefixes.some((p) => f.startsWith(p))) {
                     try {
@@ -2194,6 +2196,12 @@ export const LocalVaultService = {
         this._isDownloadingAll = true;
         this._downloadCancelled = false;
 
+        let startedForeground = false;
+        let NativeSyncService = null;
+        try {
+            NativeSyncService = require('./nativeSyncService').NativeSyncService;
+        } catch (e) { }
+
         try {
             await this.init();
 
@@ -2202,6 +2210,19 @@ export const LocalVaultService = {
             const gToken = await GoogleDriveDirectService.getValidAccessToken();
             if (!gToken) {
                 throw new Error('Akun Google Drive belum terhubung di HP. Silakan hubungkan Google Drive terlebih dahulu.');
+            }
+
+            // Start Android ForegroundService + PARTIAL_WAKE_LOCK so downloads keep running smoothly
+            // even when screen turns off, device locks, or app is minimized!
+            if (NativeSyncService?.startForegroundSync) {
+                try {
+                    await NativeSyncService.startForegroundSync(
+                        'Lumina: Unduh Cache Offline',
+                        'Menyiapkan unduhan dari Google Drive...',
+                        0
+                    );
+                    startedForeground = true;
+                } catch (fgErr) { }
             }
 
             // Resolve target items: either caller-selected items (multi-select "Cache App"),
@@ -2274,6 +2295,15 @@ export const LocalVaultService = {
             const CONCURRENCY = 3;
             let index = 0;
             let downloadedSincePersist = 0;
+            let lastNotifUpdateAt = 0;
+            if (startedForeground && NativeSyncService?.updateForegroundSync) {
+                NativeSyncService.updateForegroundSync(
+                    'Lumina: Unduh Cache Offline',
+                    `${completed}/${total} berkas • Mengunduh ${pending.length} tersisa...`,
+                    completed,
+                    total
+                );
+            }
             const downloadWorker = async () => {
                 while (!this._downloadCancelled && index < pending.length) {
                     const it = pending[index++];
@@ -2294,13 +2324,25 @@ export const LocalVaultService = {
                         failed++;
                     } finally {
                         completed++;
+                        const pct = Math.round((completed / Math.max(1, total)) * 100);
                         this._downloadProgress = {
                             current: completed,
                             total,
-                            percentage: Math.round((completed / Math.max(1, total)) * 100),
+                            percentage: pct,
                             activeFilename: filename,
                         };
                         onProgress && onProgress(this._downloadProgress);
+
+                        const now = Date.now();
+                        if (startedForeground && NativeSyncService?.updateForegroundSync && (now - lastNotifUpdateAt >= 650 || completed >= total)) {
+                            lastNotifUpdateAt = now;
+                            NativeSyncService.updateForegroundSync(
+                                `Lumina: Unduh Offline (${pct}%)`,
+                                `${completed} / ${total} berkas • ${filename}`,
+                                completed,
+                                total
+                            );
+                        }
                     }
                 }
             };
@@ -2337,6 +2379,13 @@ export const LocalVaultService = {
             this._isDownloadingAll = false;
             console.error('[LocalVaultService] Download all error:', err);
             onError && onError(err);
+        } finally {
+            this._isDownloadingAll = false;
+            if (startedForeground && NativeSyncService?.stopForegroundSync) {
+                try {
+                    await NativeSyncService.stopForegroundSync();
+                } catch (stopErr) { }
+            }
         }
     },
 
