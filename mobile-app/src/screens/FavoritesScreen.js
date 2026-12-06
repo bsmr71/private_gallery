@@ -15,6 +15,7 @@ import { THEME } from '../constants/theme';
 import { ApiService } from '../services/api';
 import PhotoViewerModal from '../components/PhotoViewerModal';
 import SecureImage from '../components/SecureImage';
+import VideoGridThumbnail from '../components/VideoGridThumbnail';
 import SFSymbol from '../components/SFSymbol';
 import { SecurityService, useDecoyMode, useAppLocked } from '../services/securityService';
 import { LocalVaultService } from '../services/localVaultService';
@@ -62,6 +63,10 @@ export default function FavoritesScreen() {
     useEffect(() => {
         if (!isDecoy) {
             fetchFavorites();
+            const unsub = LocalVaultService.subscribe(() => {
+                fetchFavorites();
+            });
+            return () => unsub && unsub();
         } else {
             setMediaItems([]);
             setIsSelectMode(false);
@@ -107,7 +112,7 @@ export default function FavoritesScreen() {
                     onPress: async () => {
                         try {
                             for (const id of selectedIds) {
-                                await ApiService.toggleFavorite(id);
+                                await LocalVaultService.toggleFavoriteLocal(id);
                             }
                             setSelectedIds([]);
                             setIsSelectMode(false);
@@ -199,11 +204,16 @@ export default function FavoritesScreen() {
                                 }}
                                 delayLongPress={220}
                             >
-                                <SecureImage
-                                    source={item.thumbnail_url || item.stream_url}
-                                    style={styles.itemImage}
-                                    resizeMode="cover"
-                                />
+                                {item.type === 'video' ? (
+                                    <VideoGridThumbnail item={item} style={styles.itemImage} />
+                                ) : (
+                                    <SecureImage
+                                        source={item.thumbnail_url || item.stream_url}
+                                        mediaId={item}
+                                        style={styles.itemImage}
+                                        resizeMode="cover"
+                                    />
+                                )}
 
                                 {isSelected && <View style={styles.selectedOverlay} />}
 

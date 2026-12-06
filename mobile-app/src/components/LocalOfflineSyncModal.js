@@ -152,31 +152,12 @@ export default function LocalOfflineSyncModal({
                     onPress: async () => {
                         setExportingToDevice(true);
                         try {
-                            const { ApiService } = require('../services/api');
-                            let currentPage = 1;
-                            let itemsToExport = [];
-                            let hasMore = true;
+                            // 100% Local-First decoupled export (zero gallery.bsmrlab.com API calls!)
+                            const itemsToExport = await LocalVaultService.getOfflineMediaCatalog({
+                                albumId: albumIdToUse,
+                            });
 
-                            while (hasMore) {
-                                const params = { all: 1, per_page: 2000, page: currentPage };
-                                if (albumIdToUse) params.album_id = albumIdToUse;
-                                const res = await ApiService.getMedia(params);
-                                if (res && res.success && Array.isArray(res.data)) {
-                                    const pag = res.pagination || res.meta;
-                                    const hasNextPage = pag
-                                        ? (Boolean(pag.has_more) || pag.current_page < pag.last_page)
-                                        : false;
-                                    if (hasNextPage && res.data.length > 0) {
-                                        currentPage++;
-                                    } else {
-                                        hasMore = false;
-                                    }
-                                } else {
-                                    hasMore = false;
-                                }
-                            }
-
-                            if (itemsToExport.length === 0) {
+                            if (!itemsToExport || itemsToExport.length === 0) {
                                 Alert.alert('Informasi', 'Tidak ada media untuk diekspor.');
                                 setExportingToDevice(false);
                                 return;

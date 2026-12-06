@@ -21,6 +21,7 @@ import SecureImage from '../components/SecureImage';
 import SFSymbol from '../components/SFSymbol';
 import { SecurityService, useDecoyMode, useAppLocked } from '../services/securityService';
 import { LocalVaultService } from '../services/localVaultService';
+import { DeviceGalleryService } from '../services/deviceGalleryService';
 import SecureVaultUnlockModal from '../components/SecureVaultUnlockModal';
 import SecureVaultScreen from './SecureVaultScreen';
 import DuplicatesModal from '../components/DuplicatesModal';
@@ -55,25 +56,7 @@ export default function AlbumsScreen({ navigation }) {
     const loadLocalAlbums = useCallback(async () => {
         if (SecurityService.isDecoyMode()) return [];
         try {
-            const localItems = await LocalVaultService.getOfflineMediaCatalog();
-            const map = new Map();
-            for (const item of localItems) {
-                const name = (item.album_name || '').trim();
-                if (!name) continue;
-                const key = item.album_id ? String(item.album_id) : `local_${name.toLowerCase()}`;
-                if (!map.has(key)) {
-                    map.set(key, {
-                        id: item.album_id || key,
-                        name,
-                        media_count: 1,
-                        cover_url: LocalVaultService.getLocalThumbUri(item) || item.thumbnail_url || null,
-                        cover_media_id: item.id,
-                    });
-                } else {
-                    map.get(key).media_count += 1;
-                }
-            }
-            return Array.from(map.values());
+            return await LocalVaultService.getLocalAlbums();
         } catch (e) {
             return [];
         }
@@ -102,7 +85,7 @@ export default function AlbumsScreen({ navigation }) {
     const fetchDuplicateCount = useCallback(async () => {
         if (SecurityService.isDecoyMode()) return;
         try {
-            const res = await ApiService.getDuplicates();
+            const res = await LocalVaultService.findLocalDuplicates();
             if (res && res.success) {
                 setDuplicateCount(res.total_duplicate_copies || 0);
             }
@@ -132,7 +115,7 @@ export default function AlbumsScreen({ navigation }) {
         if (!newAlbumName.trim()) return;
         setCreating(true);
         try {
-            const res = await ApiService.createAlbum(newAlbumName.trim());
+            const res = await LocalVaultService.createLocalAlbum(newAlbumName.trim());
             if (res.success) {
                 setNewAlbumName('');
                 setModalVisible(false);
@@ -148,43 +131,36 @@ export default function AlbumsScreen({ navigation }) {
     const handleDownloadAlbum = (album) => {
         if (!album || downloadingAlbumId) return;
         if (!album.media_count || album.media_count === 0) {
-            Alert.alert('Album Kosong', 'Tidak ada foto atau video dalam album ini untuk diunduh.');
+            Alert.alert('Album Kosong', 'Tidak ada foto atau video dalam album ini untuk diekspor.');
             return;
         }
 
         Alert.alert(
-            'Unduh Album (.zip)',
-            `Unduh seluruh ${album.media_count} foto & video dalam album "${album.name}" sebagai file ZIP?`,
+            'Ekspor Album ke Galeri HP',
+            `Ekspor seluruh ${album.media_count} foto & video dalam album "${album.name}" ke Galeri HP (100% lokal tanpa server)?`,
             [
                 { text: 'Batal', style: 'cancel' },
                 {
-                    text: 'Unduh',
+                    text: 'Ekspor Sekarang',
                     onPress: async () => {
                         setDownloadingAlbumId(album.id);
                         try {
-                            const downloadUrl = album.download_url || (await ApiService.getAlbumDownloadUrl(album.id));
-                            const safeAlbumName = album.name.replace(/[^a-zA-Z0-9._-]/g, '_') || 'album';
-                            const targetZipUri = `${FileSystemLegacy.cacheDirectory}${Date.now()}_${safeAlbumName}.zip`;
-
-                            const res = await FileSystemLegacy.downloadAsync(downloadUrl, targetZipUri);
-
-                            if (res.status !== 200) {
-                                throw new Error(`Gagal mengunduh: status server ${res.status}`);
+                            const albumItems = await LocalVaultService.getOfflineMediaCatalog({ albumId: album.id });
+                            if (!albumItems || albumItems.length === 0) {
+                                Alert.alert('Album Kosong', 'Tidak ada berkas ditemukan di album ini.');
+                                return;
                             }
-
-                            const isSharingAvailable = await Sharing.isAvailableAsync();
-                            if (isSharingAvailable) {
-                                await Sharing.shareAsync(res.uri, {
-                                    mimeType: 'application/zip',
-                                    dialogTitle: `Simpan Album ${album.name}`,
-                                    UTI: 'public.zip-archive',
-                                });
-                            } else {
-                                Alert.alert('Unduhan Selesai', `File ZIP album tersimpan:\n${res.uri}`);
-                            }
+                            await DeviceGalleryService.saveMultipleToDeviceGallery(albumItems, {
+                                onComplete: (res) => {
+                                    Alert.alert(
+                                        'Ekspor Album Selesai 🎉',
+                                        `Berhasil mengekspor ${res.successCount} berkas dari album "${album.name}" ke Galeri HP Anda.`
+                                    );
+                                },
+                            });
                         } catch (err) {
-                            console.error('Album download error:', err);
-                            Alert.alert('Gagal Mengunduh Album', err?.message || 'Terjadi kesalahan.');
+                            console.error('Album export error:', err);
+                            Alert.alert('Gagal Mengekspor Album', err?.message || 'Terjadi kesalahan.');
                         } finally {
                             setDownloadingAlbumId(null);
                         }

@@ -19,9 +19,11 @@ import { ApiService } from '../services/api';
 import { StorageService } from '../services/storage';
 import { SecurityService, useDecoyMode } from '../services/securityService';
 import { GoogleDriveDirectService } from '../services/googleDriveDirectService';
+import { LocalVaultService } from '../services/localVaultService';
 import { CryptoService } from '../services/cryptoService';
 import PhotoViewerModal from '../components/PhotoViewerModal';
 import SecureImage from '../components/SecureImage';
+import VideoGridThumbnail from '../components/VideoGridThumbnail';
 import SFSymbol from '../components/SFSymbol';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
@@ -131,12 +133,11 @@ export default function SearchScreen({ onLogout }) {
 
         setSearching(true);
         try {
-            const res = await ApiService.getMedia({ search: text.trim(), per_page: 30 });
-            if (res.success) {
-                setResults(res.data);
-            }
+            // 100% Instant 0ms Offline Local Vault Search (zero gallery.bsmrlab.com API calls!)
+            const matched = await LocalVaultService.searchLocalCatalog(text);
+            setResults(matched || []);
         } catch (e) {
-            console.warn('Search error', e);
+            console.warn('Local search error', e);
         } finally {
             setSearching(false);
         }
@@ -214,11 +215,16 @@ export default function SearchScreen({ onLogout }) {
                                         setViewerVisible(true);
                                     }}
                                 >
-                                    <SecureImage
-                                        source={item.thumbnail_url || item.stream_url}
-                                        style={styles.resultImage}
-                                        resizeMode="cover"
-                                    />
+                                    {item.type === 'video' ? (
+                                        <VideoGridThumbnail item={item} style={styles.resultImage} />
+                                    ) : (
+                                        <SecureImage
+                                            source={item.thumbnail_url || item.stream_url}
+                                            mediaId={item}
+                                            style={styles.resultImage}
+                                            resizeMode="cover"
+                                        />
+                                    )}
                                     {item.type === 'video' && (
                                         <View style={styles.videoBadge}>
                                             <SFSymbol name="play.fill" size={8} color="#ffffff" />

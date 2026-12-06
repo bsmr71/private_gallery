@@ -121,6 +121,15 @@ export default function LoginScreen({ onLoginSuccess }) {
         }
     };
 
+    const handleLocalOfflineMode = async () => {
+        await StorageService.setUser({
+            name: 'Brankas Lokal',
+            email: 'Offline Vault (AES-256)',
+        });
+        await StorageService.setToken('local_offline_vault_session_' + Date.now());
+        onLoginSuccess && onLoginSuccess();
+    };
+
     const handleOneTapGoogleAdmin = async () => {
         // Fast one-tap login using the admin's default Google Vault account
         const adminEmail = 'bismar71@gmail.com';
@@ -174,6 +183,30 @@ export default function LoginScreen({ onLoginSuccess }) {
                         </View>
                         <Text style={styles.googlePrimaryBtnText}>
                             {googleLoading ? 'Menghubungkan...' : 'Masuk dengan Akun Google'}
+                        </Text>
+                    </TouchableOpacity>
+
+                    {/* Instant 100% Offline Local Vault Mode Button */}
+                    <TouchableOpacity
+                        style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            backgroundColor: 'rgba(48, 209, 88, 0.14)',
+                            borderWidth: 1,
+                            borderColor: 'rgba(48, 209, 88, 0.38)',
+                            borderRadius: 14,
+                            height: 50,
+                            marginTop: 10,
+                            paddingHorizontal: 16,
+                        }}
+                        onPress={handleLocalOfflineMode}
+                        disabled={googleLoading || loading}
+                        activeOpacity={0.85}
+                    >
+                        <SFSymbol name="lock.fill" size={16} color="#30D158" style={{ marginRight: 8 }} />
+                        <Text style={{ color: '#30D158', fontSize: 15, fontWeight: '700' }}>
+                            Buka Mode Brankas Lokal (Offline)
                         </Text>
                     </TouchableOpacity>
 

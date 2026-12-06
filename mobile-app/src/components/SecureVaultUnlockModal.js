@@ -14,97 +14,70 @@ import {
     TouchableWithoutFeedback,
     Keyboard,
 } from 'react-native';
-import { THEME } from '../constants/theme';
-import { ApiService } from '../services/api';
+import { SecurityService } from '../services/securityService';
 import SFSymbol from './SFSymbol';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+/**
+ * 100% Offline Local Hidden Sub-Vault Unlock Modal ("Brankas Terkunci").
+ * Uses PBKDF2-HMAC-SHA256 PIN stored in Android Hardware Keystore — ZERO server OTP required!
+ */
 export default function SecureVaultUnlockModal({ visible, onClose, onUnlocked }) {
     const insets = useSafeAreaInsets();
-    const [password, setPassword] = useState('');
-    const [showPassword, setShowPassword] = useState(false);
-    const [otpCode, setOtpCode] = useState('');
-    const [otpType, setOtpType] = useState('email'); // 'email' or 'authenticator'
+    const [hasPin, setHasPin] = useState(true);
+    const [pinInput, setPinInput] = useState('');
+    const [confirmPinInput, setConfirmPinInput] = useState('');
     const [loading, setLoading] = useState(false);
-    const [sendingOtp, setSendingOtp] = useState(false);
-    const [countdown, setCountdown] = useState(0);
-    const [statusData, setStatusData] = useState(null);
 
     useEffect(() => {
         if (visible) {
-            setPassword('');
-            setOtpCode('');
-            setCountdown(0);
-            fetchStatus();
+            setPinInput('');
+            setConfirmPinInput('');
+            SecurityService.hasHiddenVaultPin().then((exists) => {
+                setHasPin(exists);
+            }).catch(() => setHasPin(false));
         }
     }, [visible]);
 
-    useEffect(() => {
-        let timer;
-        if (countdown > 0) {
-            timer = setTimeout(() => setCountdown(countdown - 1), 1000);
-        }
-        return () => clearTimeout(timer);
-    }, [countdown]);
-
-    const fetchStatus = async () => {
-        try {
-            const res = await ApiService.getVaultStatus();
-            if (res.success) {
-                setStatusData(res.data);
-                // Default to authenticator if user has it, else email
-                if (res.data.has_authenticator) {
-                    setOtpType('authenticator');
-                } else {
-                    setOtpType('email');
-                }
-            }
-        } catch (e) {
-            // fallback default
-        }
-    };
-
-    const handleSendEmailOtp = async () => {
-        setSendingOtp(true);
-        try {
-            const res = await ApiService.requestVaultEmailOtp();
-            if (res.success) {
-                setCountdown(45);
-                Alert.alert('Kode OTP Terkirim', res.message || 'Silakan periksa kotak masuk email Anda.');
-            }
-        } catch (err) {
-            Alert.alert('Gagal Mengirim OTP', err.message || 'Tidak dapat mengirim kode OTP email.');
-        } finally {
-            setSendingOtp(false);
-        }
-    };
-
-    const handleUnlock = async () => {
-        if (!password) {
-            Alert.alert('Perhatian', 'Harap masukkan kata sandi akun Anda.');
-            return;
-        }
-        if (!otpCode || otpCode.length !== 6) {
-            Alert.alert('Perhatian', 'Harap masukkan 6-digit kode OTP.');
+    const handleSubmit = async () => {
+        if (!pinInput || pinInput.length < 4 || !/^\d{4,6}$/.test(pinInput)) {
+            Alert.alert('PIN Tidak Valid', 'Masukkan 4–6 digit angka PIN Brankas Terkunci.');
             return;
         }
 
         setLoading(true);
         try {
-            const res = await ApiService.unlockVault(password, otpCode, otpType);
-            if (res.success && res.vault_token) {
-                setPassword('');
-                setOtpCode('');
-                onUnlocked(res.vault_token);
+            if (!hasPin) {
+                if (pinInput !== confirmPinInput) {
+                    Alert.alert('PIN Tidak Cocok', 'Konfirmasi PIN harus sama persis dengan PIN baru.');
+                    return;
+                }
+                const saved = await SecurityService.setHiddenVaultPin(pinInput);
+                if (saved) {
+                    setPinInput('');
+                    setConfirmPinInput('');
+                    onUnlocked('local_hidden_vault_unlocked');
+                } else {
+                    Alert.alert('Gagal', 'Tidak dapat menyimpan PIN Brankas Terkunci.');
+                }
+                return;
+            }
+
+            const ok = await SecurityService.verifyHiddenVaultPin(pinInput);
+            if (ok) {
+                setPinInput('');
+                onUnlocked('local_hidden_vault_unlocked');
             } else {
-                Alert.alert('Gagal Membuka', res.message || 'Verifikasi gagal.');
+                Alert.alert('PIN Salah', 'PIN Brankas Terkunci yang Anda masukkan tidak cocok.');
             }
         } catch (err) {
-            Alert.alert('Verifikasi Gagal', err.message || 'Kata sandi atau kode OTP tidak valid.');
+            Alert.alert('Gagal', err?.message || 'Terjadi kesalahan saat memverifikasi PIN.');
         } finally {
             setLoading(false);
         }
     };
+
+    if (!visible) return null;
 
     return (
         <Modal
@@ -123,146 +96,73 @@ export default function SecureVaultUnlockModal({ visible, onClose, onUnlocked })
                             <ScrollView
                                 showsVerticalScrollIndicator={false}
                                 keyboardShouldPersistTaps="handled"
-                                contentContainerStyle={[styles.scrollInner, { paddingBottom: Math.max(insets.bottom, 20) + 24 }]}
+                                contentContainerStyle={[styles.scrollInner, { paddingBottom: Math.max(insets.bottom, 20) + 20 }]}
                             >
-                                {/* Vault Icon Emblem */}
                                 <View style={styles.iconCircle}>
-                                    <SFSymbol name="lock.fill" size={32} color="#FF9F0A" />
+                                    <SFSymbol name="lock.fill" size={30} color="#FF9F0A" />
                                 </View>
 
-                                <Text style={styles.modalTitle}>Brankas Terkunci</Text>
+                                <Text style={styles.modalTitle}>
+                                    {hasPin ? 'Buka Brankas Terkunci' : 'Buat PIN Brankas Terkunci'}
+                                </Text>
                                 <Text style={styles.modalSubtitle}>
-                                    Masukkan kata sandi dan kode OTP untuk membuka folder rahasia Anda.
+                                    {hasPin
+                                        ? 'Masukkan PIN khusus (4–6 digit) untuk mengakses media tersembunyi Anda secara 100% offline.'
+                                        : 'Atur PIN khusus (4–6 digit) untuk mengunci media paling rahasia Anda di Android Hardware Keystore.'}
                                 </Text>
 
-                                {/* Password Input */}
                                 <View style={styles.fieldBlock}>
-                                    <Text style={styles.label}>Kata Sandi Akun</Text>
-                                    <View style={styles.passwordWrapper}>
-                                        <TextInput
-                                            style={styles.passwordInput}
-                                            placeholder="Kata Sandi Anda"
-                                            placeholderTextColor="#8E8E93"
-                                            value={password}
-                                            onChangeText={setPassword}
-                                            secureTextEntry={!showPassword}
-                                            autoCapitalize="none"
-                                            autoCorrect={false}
-                                        />
-                                        <TouchableOpacity
-                                            style={styles.eyeBtn}
-                                            onPress={() => setShowPassword(!showPassword)}
-                                        >
-                                            <SFSymbol
-                                                name={showPassword ? 'eye.slash' : 'eye'}
-                                                size={18}
-                                                color="#8E8E93"
-                                            />
-                                        </TouchableOpacity>
-                                    </View>
-                                </View>
-
-                                {/* Method Switcher: Authenticator vs Email */}
-                                <View style={styles.fieldBlock}>
-                                    <Text style={styles.label}>Metode Verifikasi OTP</Text>
-                                    <View style={styles.tabSwitch}>
-                                        {statusData?.has_authenticator && (
-                                            <TouchableOpacity
-                                                style={[styles.tabBtn, otpType === 'authenticator' && styles.tabBtnActive]}
-                                                onPress={() => setOtpType('authenticator')}
-                                                activeOpacity={0.8}
-                                            >
-                                                <SFSymbol
-                                                    name="key.fill"
-                                                    size={13}
-                                                    color={otpType === 'authenticator' ? '#ffffff' : '#8E8E93'}
-                                                    style={{ marginRight: 6 }}
-                                                />
-                                                <Text style={[styles.tabText, otpType === 'authenticator' && styles.tabTextActive]}>
-                                                    Authenticator
-                                                </Text>
-                                            </TouchableOpacity>
-                                        )}
-
-                                        <TouchableOpacity
-                                            style={[styles.tabBtn, otpType === 'email' && styles.tabBtnActive]}
-                                            onPress={() => setOtpType('email')}
-                                            activeOpacity={0.8}
-                                        >
-                                            <SFSymbol
-                                                name="envelope.fill"
-                                                size={13}
-                                                color={otpType === 'email' ? '#ffffff' : '#8E8E93'}
-                                                style={{ marginRight: 6 }}
-                                            />
-                                            <Text style={[styles.tabText, otpType === 'email' && styles.tabTextActive]}>
-                                                OTP Email
-                                            </Text>
-                                        </TouchableOpacity>
-                                    </View>
-                                </View>
-
-                                {/* Email OTP Action Button */}
-                                {otpType === 'email' && (
-                                    <View style={styles.emailOtpActionBox}>
-                                        <TouchableOpacity
-                                            style={[styles.sendOtpBtn, countdown > 0 && styles.sendOtpBtnDisabled]}
-                                            onPress={handleSendEmailOtp}
-                                            disabled={sendingOtp || countdown > 0}
-                                            activeOpacity={0.8}
-                                        >
-                                            {sendingOtp ? (
-                                                <ActivityIndicator size="small" color="#0A84FF" />
-                                            ) : (
-                                                <Text style={styles.sendOtpText}>
-                                                    {countdown > 0
-                                                        ? `Kirim ulang (${countdown}s)`
-                                                        : 'Kirim Kode OTP ke Email'}
-                                                </Text>
-                                            )}
-                                        </TouchableOpacity>
-                                        {statusData?.email && (
-                                            <Text style={styles.emailHint}>
-                                                Ke: {statusData.email}
-                                            </Text>
-                                        )}
-                                    </View>
-                                )}
-
-                                {/* OTP 6-Digit Input */}
-                                <View style={styles.fieldBlock}>
-                                    <Text style={styles.label}>
-                                        {otpType === 'authenticator' ? 'Kode Authenticator (6 digit)' : 'Kode OTP Email (6 digit)'}
-                                    </Text>
+                                    <Text style={styles.label}>{hasPin ? 'PIN Brankas Terkunci' : 'Buat PIN Baru (4–6 Digit)'}</Text>
                                     <TextInput
-                                        style={styles.otpInput}
-                                        placeholder="000000"
+                                        style={styles.pinInput}
+                                        placeholder="••••••"
                                         placeholderTextColor="#636366"
-                                        value={otpCode}
-                                        onChangeText={setOtpCode}
+                                        value={pinInput}
+                                        onChangeText={setPinInput}
                                         keyboardType="number-pad"
+                                        secureTextEntry
                                         maxLength={6}
-                                        textAlign="center"
+                                        autoFocus
+                                        onSubmitEditing={hasPin ? handleSubmit : undefined}
                                     />
                                 </View>
 
-                                {/* Action Buttons */}
+                                {!hasPin && (
+                                    <View style={styles.fieldBlock}>
+                                        <Text style={styles.label}>Konfirmasi PIN Baru</Text>
+                                        <TextInput
+                                            style={styles.pinInput}
+                                            placeholder="••••••"
+                                            placeholderTextColor="#636366"
+                                            value={confirmPinInput}
+                                            onChangeText={setConfirmPinInput}
+                                            keyboardType="number-pad"
+                                            secureTextEntry
+                                            maxLength={6}
+                                            onSubmitEditing={handleSubmit}
+                                        />
+                                    </View>
+                                )}
+
                                 <TouchableOpacity
-                                    style={styles.unlockBtn}
-                                    onPress={handleUnlock}
+                                    style={[styles.unlockBtn, loading && { opacity: 0.6 }]}
+                                    onPress={handleSubmit}
                                     disabled={loading}
                                     activeOpacity={0.8}
                                 >
                                     {loading ? (
-                                        <ActivityIndicator color="#ffffff" />
+                                        <ActivityIndicator color="#000000" />
                                     ) : (
-                                        <Text style={styles.unlockBtnText}>Buka Brankas Terkunci</Text>
+                                        <Text style={styles.unlockBtnText}>
+                                            {hasPin ? 'Buka Brankas' : 'Simpan PIN & Buka'}
+                                        </Text>
                                     )}
                                 </TouchableOpacity>
 
                                 <TouchableOpacity
                                     style={styles.cancelBtn}
                                     onPress={onClose}
+                                    disabled={loading}
                                     activeOpacity={0.7}
                                 >
                                     <Text style={styles.cancelBtnText}>Batal</Text>
@@ -277,25 +177,20 @@ export default function SecureVaultUnlockModal({ visible, onClose, onUnlocked })
 }
 
 const styles = StyleSheet.create({
-    overlay: {
-        flex: 1,
-    },
+    overlay: { flex: 1 },
     backdrop: {
         flex: 1,
-        backgroundColor: 'rgba(0, 0, 0, 0.75)',
+        backgroundColor: 'rgba(0, 0, 0, 0.78)',
         justifyContent: 'center',
-        alignItems: 'center',
         paddingHorizontal: 20,
     },
     sheetCard: {
-        width: '100%',
-        maxHeight: '90%',
-        backgroundColor: '#1c1c1e',
+        backgroundColor: '#1C1C1E',
         borderRadius: 24,
         borderWidth: 1,
-        borderColor: 'rgba(255, 255, 255, 0.12)',
+        borderColor: 'rgba(255, 159, 10, 0.25)',
+        maxHeight: '82%',
         overflow: 'hidden',
-        elevation: 20,
     },
     scrollInner: {
         padding: 24,
@@ -305,22 +200,21 @@ const styles = StyleSheet.create({
         width: 64,
         height: 64,
         borderRadius: 32,
-        backgroundColor: 'rgba(255, 159, 10, 0.16)',
+        backgroundColor: 'rgba(255, 159, 10, 0.14)',
         alignItems: 'center',
         justifyContent: 'center',
-        marginBottom: 16,
+        marginBottom: 14,
         borderWidth: 1,
-        borderColor: 'rgba(255, 159, 10, 0.3)',
+        borderColor: 'rgba(255, 159, 10, 0.35)',
     },
     modalTitle: {
-        color: '#ffffff',
+        color: '#FFFFFF',
         fontSize: 20,
-        fontWeight: '800',
-        letterSpacing: -0.4,
+        fontWeight: '700',
         textAlign: 'center',
     },
     modalSubtitle: {
-        color: '#98989f',
+        color: '#8E8E93',
         fontSize: 13,
         textAlign: 'center',
         marginTop: 6,
@@ -329,113 +223,49 @@ const styles = StyleSheet.create({
     },
     fieldBlock: {
         width: '100%',
-        marginBottom: 16,
-    },
-    label: {
-        color: '#cbd5e1',
-        fontSize: 13,
-        fontWeight: '600',
-        marginBottom: 8,
-    },
-    passwordWrapper: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        backgroundColor: '#2c2c2e',
-        borderRadius: 12,
-        paddingHorizontal: 14,
-    },
-    passwordInput: {
-        flex: 1,
-        color: '#ffffff',
-        paddingVertical: 12,
-        fontSize: 15,
-    },
-    eyeBtn: {
-        padding: 8,
-    },
-    tabSwitch: {
-        flexDirection: 'row',
-        backgroundColor: '#2c2c2e',
-        borderRadius: 12,
-        padding: 4,
-    },
-    tabBtn: {
-        flex: 1,
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'center',
-        paddingVertical: 8,
-        borderRadius: 9,
-    },
-    tabBtnActive: {
-        backgroundColor: '#3a3a3c',
-    },
-    tabText: {
-        color: '#8E8E93',
-        fontSize: 13,
-        fontWeight: '600',
-    },
-    tabTextActive: {
-        color: '#ffffff',
-    },
-    emailOtpActionBox: {
-        width: '100%',
-        alignItems: 'center',
         marginBottom: 14,
     },
-    sendOtpBtn: {
-        paddingVertical: 9,
-        paddingHorizontal: 16,
-        backgroundColor: 'rgba(10, 132, 255, 0.15)',
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: 'rgba(10, 132, 255, 0.3)',
-    },
-    sendOtpBtnDisabled: {
-        opacity: 0.5,
-    },
-    sendOtpText: {
-        color: '#0A84FF',
-        fontSize: 13,
+    label: {
+        color: '#AEAEB2',
+        fontSize: 12,
         fontWeight: '600',
+        marginBottom: 6,
     },
-    emailHint: {
-        color: '#636366',
-        fontSize: 11,
-        marginTop: 6,
-    },
-    otpInput: {
-        backgroundColor: '#2c2c2e',
-        color: '#FF9F0A',
-        fontSize: 24,
-        fontWeight: '700',
-        letterSpacing: 8,
+    pinInput: {
+        width: '100%',
+        height: 50,
+        backgroundColor: '#2C2C2E',
         borderRadius: 12,
-        paddingVertical: 12,
         paddingHorizontal: 16,
-        borderWidth: 1.5,
-        borderColor: 'rgba(255, 159, 10, 0.35)',
+        color: '#FFFFFF',
+        fontSize: 20,
+        letterSpacing: 8,
+        textAlign: 'center',
+        borderWidth: 1,
+        borderColor: 'rgba(255, 255, 255, 0.12)',
     },
     unlockBtn: {
         width: '100%',
+        height: 48,
         backgroundColor: '#FF9F0A',
         borderRadius: 14,
-        paddingVertical: 14,
         alignItems: 'center',
-        marginTop: 8,
+        justifyContent: 'center',
+        marginTop: 6,
     },
     unlockBtnText: {
         color: '#000000',
-        fontSize: 16,
+        fontSize: 15,
         fontWeight: '700',
     },
     cancelBtn: {
-        paddingVertical: 12,
-        marginTop: 4,
+        marginTop: 14,
+        paddingVertical: 8,
+        paddingHorizontal: 20,
     },
     cancelBtnText: {
         color: '#8E8E93',
         fontSize: 14,
-        fontWeight: '500',
+        fontWeight: '600',
     },
 });

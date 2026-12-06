@@ -104,10 +104,13 @@ export const StorageService = {
 
     async setVaultDirectoryUri(uri) {
         try {
+            const { CryptoService } = require('./cryptoService');
             if (uri) {
                 await AsyncStorage.setItem('@vault_directory_uri', uri);
+                await CryptoService.secureSet('vault_folder_uri', uri);
             } else {
                 await AsyncStorage.removeItem('@vault_directory_uri');
+                await CryptoService.secureRemove('vault_folder_uri');
             }
         } catch (e) {}
     },
@@ -124,6 +127,25 @@ export const StorageService = {
     async setAutoDeleteLocal(boolVal) {
         try {
             await AsyncStorage.setItem('@vault_auto_delete_local', boolVal ? 'true' : 'false');
+            const { CryptoService } = require('./cryptoService');
+            await CryptoService.secureSet('auto_delete_local', boolVal ? 'true' : 'false');
+        } catch (e) {}
+    },
+
+    async getWifiOnlyBackup() {
+        try {
+            const val = await AsyncStorage.getItem('@vault_wifi_only_backup');
+            return val === 'true'; // Default false (Wi-Fi + Cellular)
+        } catch (e) {
+            return false;
+        }
+    },
+
+    async setWifiOnlyBackup(boolVal) {
+        try {
+            await AsyncStorage.setItem('@vault_wifi_only_backup', boolVal ? 'true' : 'false');
+            const { CryptoService } = require('./cryptoService');
+            await CryptoService.secureSet('wifi_only_backup', boolVal ? 'true' : 'false');
         } catch (e) {}
     },
 
@@ -202,6 +224,8 @@ export const StorageService = {
     async setBackgroundSyncEnabled(boolVal) {
         try {
             await AsyncStorage.setItem('@vault_background_sync_enabled', boolVal ? 'true' : 'false');
+            const { CryptoService } = require('./cryptoService');
+            await CryptoService.secureSet('background_sync_enabled', boolVal ? 'true' : 'false');
         } catch (e) {}
     },
 

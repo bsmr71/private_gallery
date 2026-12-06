@@ -21,6 +21,7 @@ import SFSymbol from './SFSymbol';
 import { SyncService } from '../services/syncService';
 import { StorageService } from '../services/storage';
 import { LocalVaultService } from '../services/localVaultService';
+import { BackgroundSyncService } from '../services/backgroundSyncService';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
@@ -39,6 +40,8 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
     const [pendingAssets, setPendingAssets] = useState([]);
     const [autoDelete, setAutoDelete] = useState(true);
     const [autoSync, setAutoSync] = useState(true);
+    const [backgroundSync, setBackgroundSync] = useState(true);
+    const [wifiOnlyBackup, setWifiOnlyBackup] = useState(false);
     const [keepLocalVault, setKeepLocalVault] = useState(true);
     const [vaultStorageInfo, setVaultStorageInfo] = useState({ formatted: '0 MB', count: 0 });
     const [stealthMode, setStealthMode] = useState(false);
@@ -50,6 +53,8 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                 const uri = await StorageService.getVaultDirectoryUri();
                 const del = await StorageService.getAutoDeleteLocal();
                 const syncOnOpen = await StorageService.getAutoSyncEnabled();
+                const bgSync = await StorageService.getBackgroundSyncEnabled();
+                const wifiOnly = await StorageService.getWifiOnlyBackup();
                 const keepLocal = await StorageService.getKeepLocalVault();
                 const storageInfo = await LocalVaultService.getVaultStorageUsage();
                 const pendingBackups = await LocalVaultService.getPendingBackupEntries({ includeBackoff: true });
@@ -58,6 +63,8 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                 setHasFolderUri(!!uri);
                 setAutoDelete(del);
                 setAutoSync(syncOnOpen);
+                setBackgroundSync(bgSync);
+                setWifiOnlyBackup(wifiOnly);
                 setKeepLocalVault(keepLocal);
                 setVaultStorageInfo(storageInfo);
                 setPendingBackupCount(pendingBackups.length);
@@ -110,6 +117,8 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                 if (folder && !folder.cancelled) {
                     setFolderName(folder.name);
                     setHasFolderUri(true);
+                    // Re-arm native WorkManager background folder watcher with the newly selected SAF folder!
+                    BackgroundSyncService.register().catch(() => {});
                     // Scan folder right away
                     setLoadingFolder(true);
                     const scanned = await SyncService.scanVaultFolder();
@@ -140,11 +149,28 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
         const handleToggleAutoDelete = async (val) => {
             setAutoDelete(val);
             await StorageService.setAutoDeleteLocal(val);
+            BackgroundSyncService.syncNativeConfig().catch(() => {});
         };
 
         const handleToggleAutoSync = async (val) => {
             setAutoSync(val);
             await StorageService.setAutoSyncEnabled(val);
+        };
+
+        const handleToggleBackgroundSync = async (val) => {
+            setBackgroundSync(val);
+            await StorageService.setBackgroundSyncEnabled(val);
+            if (val) {
+                BackgroundSyncService.register().catch(() => {});
+            } else {
+                BackgroundSyncService.unregister().catch(() => {});
+            }
+        };
+
+        const handleToggleWifiOnly = async (val) => {
+            setWifiOnlyBackup(val);
+            await StorageService.setWifiOnlyBackup(val);
+            BackgroundSyncService.register().catch(() => {});
         };
 
         const handleToggleKeepLocalVault = async (val) => {
@@ -516,12 +542,50 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                                     <View style={{ flex: 1, marginRight: 12 }}>
                                         <Text style={styles.toggleTitle}>Auto-Sync Saat Buka Aplikasi</Text>
                                         <Text style={styles.toggleDesc}>
-                                            Otomatis memindai dan mencadangkan foto baru saat Anda membuka aplikasi tanpa perlu menekan tombol manual.
+                                            Otomatis memindai dan mengenkripsi foto baru saat Anda membuka aplikasi.
                                         </Text>
                                     </View>
                                     <Switch
                                         value={autoSync}
                                         onValueChange={handleToggleAutoSync}
+                                        trackColor={{ false: '#3a3a3c', true: '#0A84FF' }}
+                                        thumbColor="#ffffff"
+                                        disabled={syncing}
+                                    />
+                                </View>
+
+                                <View style={styles.divider} />
+
+                                {/* Native Background Encryption & Drive Backup Toggle */}
+                                <View style={styles.toggleRow}>
+                                    <View style={{ flex: 1, marginRight: 12 }}>
+                                        <Text style={styles.toggleTitle}>Enkripsi &amp; Backup Latar Belakang</Text>
+                                        <Text style={styles.toggleDesc}>
+                                            Tetap mengenkripsi folder target &amp; backup ke Google Drive otomatis lewat Android WorkManager walau aplikasi ditutup atau layar HP mati.
+                                        </Text>
+                                    </View>
+                                    <Switch
+                                        value={backgroundSync}
+                                        onValueChange={handleToggleBackgroundSync}
+                                        trackColor={{ false: '#3a3a3c', true: '#30D158' }}
+                                        thumbColor="#ffffff"
+                                        disabled={syncing}
+                                    />
+                                </View>
+
+                                <View style={styles.divider} />
+
+                                {/* Wi-Fi Only Cloud Backup Toggle */}
+                                <View style={styles.toggleRow}>
+                                    <View style={{ flex: 1, marginRight: 12 }}>
+                                        <Text style={styles.toggleTitle}>Backup Drive Hanya Saat Wi-Fi</Text>
+                                        <Text style={styles.toggleDesc}>
+                                            Jika aktif, upload backup ke Google Drive menunggu Wi-Fi (enkripsi lokal HP tetap berjalan instan 24/7).
+                                        </Text>
+                                    </View>
+                                    <Switch
+                                        value={wifiOnlyBackup}
+                                        onValueChange={handleToggleWifiOnly}
                                         trackColor={{ false: '#3a3a3c', true: '#0A84FF' }}
                                         thumbColor="#ffffff"
                                         disabled={syncing}

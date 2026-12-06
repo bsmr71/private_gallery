@@ -14,9 +14,11 @@ import {
     SafeAreaView,
 } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
+import * as VideoThumbnails from 'expo-video-thumbnails';
 import { THEME } from '../constants/theme';
-import { ApiService } from '../services/api';
+import { LocalVaultService } from '../services/localVaultService';
 import SecureImage from '../components/SecureImage';
+import VideoGridThumbnail from '../components/VideoGridThumbnail';
 import SFSymbol from '../components/SFSymbol';
 import PhotoViewerModal from '../components/PhotoViewerModal';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -56,31 +58,20 @@ export default function SecureVaultScreen({ visible, vaultToken, onClose }) {
         return () => sub.remove();
     }, [visible, onClose]);
 
-    const fetchVaultMedia = useCallback(async (pageNum = 1) => {
+    const fetchVaultMedia = useCallback(async () => {
         if (!vaultToken) return;
         try {
-            const res = await ApiService.getVaultMedia(vaultToken, pageNum);
-            if (res.success) {
-                if (pageNum === 1) {
-                    setMediaItems(res.data);
-                } else {
-                    setMediaItems((prev) => [...prev, ...res.data]);
-                }
-                setHasMore(res.pagination.current_page < res.pagination.last_page);
-                setPage(pageNum);
-            }
+            // 100% Offline Local Hidden Sub-Vault (zero server calls!)
+            const hiddenItems = await LocalVaultService.getOfflineMediaCatalog({ onlyHidden: true });
+            setMediaItems(hiddenItems || []);
+            setHasMore(false);
         } catch (err) {
-            if (err.data?.session_expired) {
-                Alert.alert('Sesi Berakhir', 'Sesi brankas telah kedaluwarsa demi keamanan.');
-                onClose && onClose();
-            } else {
-                console.warn('Vault fetch error', err);
-            }
+            console.warn('Local hidden vault fetch error:', err);
         } finally {
             setLoading(false);
             setRefreshing(false);
         }
-    }, [vaultToken, onClose]);
+    }, [vaultToken]);
 
     useEffect(() => {
         if (visible && vaultToken) {
@@ -134,7 +125,7 @@ export default function SecureVaultScreen({ visible, vaultToken, onClose }) {
                     onPress: async () => {
                         setActionLoading(true);
                         try {
-                            const res = await ApiService.unlockMediaFromVault(vaultToken, selectedIds);
+                            const res = await LocalVaultService.setHiddenVaultLocal(selectedIds, false);
                             if (res.success) {
                                 Alert.alert('Berhasil', res.message);
                                 setMediaItems((prev) => prev.filter((m) => !selectedIds.includes(m.id)));
@@ -172,29 +163,30 @@ export default function SecureVaultScreen({ visible, vaultToken, onClose }) {
 
                 for (const asset of result.assets) {
                     try {
-                        const filename = asset.fileName || asset.uri.split('/').pop() || 'secure_upload.jpg';
-                        const mimeType = asset.mimeType || (asset.type === 'video' ? 'video/mp4' : 'image/jpeg');
-
-                        const uploadRes = await ApiService.uploadMedia(
-                            asset.uri,
-                            filename,
-                            mimeType,
-                            null,
-                            filename
-                        );
-
-                        if (uploadRes.success && uploadRes.data?.id) {
-                            // Immediately lock to vault
-                            await ApiService.lockMediaToVault([uploadRes.data.id]);
-                            uploadCount++;
+                        const isVideo = asset.type === 'video' || (asset.mimeType && asset.mimeType.includes('video'));
+                        const filename = asset.fileName || asset.uri.split('/').pop() || (isVideo ? 'secure_video.mp4' : 'secure_upload.jpg');
+                        const mimeType = asset.mimeType || (isVideo ? 'video/mp4' : 'image/jpeg');
+                        let thumbUri = null;
+                        if (isVideo && VideoThumbnails?.getThumbnailAsync) {
+                            try {
+                                const vt = await VideoThumbnails.getThumbnailAsync(asset.uri, { time: 500, quality: 0.88 });
+                                thumbUri = vt?.uri || null;
+                            } catch (e) {}
                         }
+                        const localId = `local_hid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+                        const saved = await LocalVaultService.saveSyncedAsset(localId, asset.uri, filename, mimeType, {
+                            isHiddenVault: true,
+                            pendingBackup: true,
+                            localThumbUri: thumbUri,
+                        });
+                        if (saved) uploadCount++;
                     } catch (e) {
-                        console.warn('Upload error', e);
+                        console.warn('Hidden vault encrypt error', e);
                     }
                 }
 
-                Alert.alert('Selesai', `${uploadCount} foto/video berhasil diunggah langsung ke Brankas Terkunci.`);
-                fetchVaultMedia(1);
+                Alert.alert('Tersimpan di Brankas Terkunci 🔒', `${uploadCount} foto/video berhasil dienkripsi 100% asli ke Brankas Terkunci (Offline).`);
+                fetchVaultMedia();
             }
         } catch (e) {
             Alert.alert('Error', e.message);
@@ -243,7 +235,7 @@ export default function SecureVaultScreen({ visible, vaultToken, onClose }) {
             <View style={styles.titleBox}>
                 <Text style={styles.title}>Brankas Terkunci</Text>
                 <Text style={styles.subtitle}>
-                    {mediaItems.length} foto & video terenkripsi • Terproteksi Password & OTP
+                    {mediaItems.length} foto & video terenkripsi • Terproteksi PIN Lokal Offline
                 </Text>
             </View>
         </View>
@@ -318,11 +310,16 @@ export default function SecureVaultScreen({ visible, vaultToken, onClose }) {
                                     }}
                                     delayLongPress={220}
                                 >
-                                    <SecureImage
-                                        source={item.thumbnail_url}
-                                        style={styles.thumbImage}
-                                        resizeMode="cover"
-                                    />
+                                    {item.type === 'video' ? (
+                                        <VideoGridThumbnail item={item} style={styles.thumbImage} />
+                                    ) : (
+                                        <SecureImage
+                                            source={item.thumbnail_url}
+                                            mediaId={item}
+                                            style={styles.thumbImage}
+                                            resizeMode="cover"
+                                        />
+                                    )}
 
                                     {isSelected && <View style={styles.selectedOverlay} />}
 

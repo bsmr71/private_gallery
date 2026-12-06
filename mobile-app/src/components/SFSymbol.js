@@ -562,6 +562,91 @@ export default function SFSymbol({ name, size = 24, color = '#ffffff', focused =
             );
         }
 
+        case 'lock.shield':
+        case 'lock.shield.fill': {
+            const isFilled = name === 'lock.shield.fill' || focused;
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Path
+                        d="M12 2.5L4.5 5.5V11.2C4.5 16.2 7.7 20.6 12 22C16.3 20.6 19.5 16.2 19.5 11.2V5.5L12 2.5Z"
+                        stroke={color}
+                        strokeWidth={strokeWidth}
+                        strokeLinejoin="round"
+                        fill={isFilled ? color : 'none'}
+                        fillOpacity={isFilled ? 0.22 : 0}
+                    />
+                    <Rect x="8.8" y="11" width="6.4" height="5.2" rx="1.4" stroke={color} strokeWidth={strokeWidth * 0.9} fill={isFilled ? color : 'none'} />
+                    <Path d="M10.2 11V9.3C10.2 8.2 11 7.4 12 7.4C13 7.4 13.8 8.2 13.8 9.3V11" stroke={color} strokeWidth={strokeWidth * 0.9} strokeLinecap="round" />
+                </Svg>
+            );
+        }
+        case 'square.on.square': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Rect x="8.5" y="8.5" width="12" height="12" rx="2.5" stroke={color} strokeWidth={strokeWidth} />
+                    <Path d="M15.5 8.5V6C15.5 4.62 14.38 3.5 13 3.5H6C4.62 3.5 3.5 4.62 3.5 6V13C3.5 14.38 4.62 15.5 6 15.5H8.5" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+                </Svg>
+            );
+        }
+        case 'star.fill': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill={color} style={style}>
+                    <Path d="M12 2.8L14.85 8.58L21.22 9.5L16.61 14L17.7 20.34L12 17.34L6.3 20.34L7.39 14L2.78 9.5L9.15 8.58L12 2.8Z" />
+                </Svg>
+            );
+        }
+        case 'ellipsis': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Circle cx="6" cy="12" r="1.6" fill={color} />
+                    <Circle cx="12" cy="12" r="1.6" fill={color} />
+                    <Circle cx="18" cy="12" r="1.6" fill={color} />
+                </Svg>
+            );
+        }
+        case 'exclamationmark.circle.fill': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Circle cx="12" cy="12" r="10" fill={color} />
+                    <Path d="M12 7V13" stroke="#000000" strokeWidth={2.2} strokeLinecap="round" />
+                    <Circle cx="12" cy="16.8" r="1.2" fill="#000000" />
+                </Svg>
+            );
+        }
+        case 'heart.slash': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Path
+                        d="M12 21.35L10.55 20.03C5.4 15.36 2 12.28 2 8.5C2 5.42 4.42 3 7.5 3C9.24 3 10.91 3.81 12 5.09C13.09 3.81 14.76 3 16.5 3C19.58 3 22 5.42 22 8.5C22 12.28 18.6 15.36 13.45 20.04L12 21.35Z"
+                        stroke={color}
+                        strokeWidth={strokeWidth}
+                        strokeLinejoin="round"
+                        opacity={0.7}
+                    />
+                    <Path d="M3 3L21 21" stroke={color} strokeWidth={strokeWidth * 1.1} strokeLinecap="round" />
+                </Svg>
+            );
+        }
+        case 'person.crop.circle.fill': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Circle cx="12" cy="12" r="10" fill={color} opacity={0.22} />
+                    <Circle cx="12" cy="12" r="9.5" stroke={color} strokeWidth={strokeWidth * 0.9} />
+                    <Circle cx="12" cy="9.2" r="3" fill={color} />
+                    <Path d="M6.8 18.4C7.9 15.8 9.8 14.5 12 14.5C14.2 14.5 16.1 15.8 17.2 18.4" stroke={color} strokeWidth={strokeWidth * 1.1} strokeLinecap="round" />
+                </Svg>
+            );
+        }
+        case 'arrow.triangle.2.circlepath.circle.fill': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Circle cx="12" cy="12" r="10" fill={color} opacity={0.2} />
+                    <Path d="M17.5 11.2A5.5 5.5 0 0 0 7.2 9.5M6.8 6.5V9.5H9.8" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
+                    <Path d="M6.5 12.8A5.5 5.5 0 0 0 16.8 14.5M17.2 17.5V14.5H14.2" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
+                </Svg>
+            );
+        }
+
         default:
             return null;
     }

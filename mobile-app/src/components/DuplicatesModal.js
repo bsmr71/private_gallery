@@ -14,7 +14,7 @@ import {
 } from 'react-native';
 import SFSymbol from './SFSymbol';
 import SecureImage from './SecureImage';
-import { ApiService } from '../services/api';
+import { LocalVaultService } from '../services/localVaultService';
 import { THEME } from '../constants/theme';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -37,8 +37,9 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
     const loadDuplicates = useCallback(async (isRefresh = false) => {
         try {
             if (!isRefresh) setLoading(true);
-            const res = await ApiService.getDuplicates();
-            if (res.success) {
+            // 100% Local Offline Duplicate Scan (SHA-256 + size/filename)
+            const res = await LocalVaultService.findLocalDuplicates();
+            if (res && res.success) {
                 setDuplicateData(res);
             }
         } catch (e) {
@@ -70,16 +71,13 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                     onPress: async () => {
                         setMergingKey(group.group_key);
                         try {
-                            const duplicateIds = group.items
-                                .filter((m) => m.id !== group.keeper_id)
-                                .map((m) => m.id);
-
-                            const res = await ApiService.mergeDuplicates(group.keeper_id, duplicateIds);
-                            if (res.success) {
-                                Alert.alert('Berhasil Digabungkan', `${res.message}\nRuang hemat: ${res.formatted_freed}`);
-                                loadDuplicates(true);
-                                onDuplicatesMerged && onDuplicatesMerged();
+                            const duplicates = group.items.filter((m) => m.id !== group.keeper_id);
+                            for (const dup of duplicates) {
+                                await LocalVaultService.deleteLocalMedia(dup, { deleteFromDrive: true });
                             }
+                            Alert.alert('Berhasil Digabungkan', `${duplicates.length} salinan ganda dihapus dari HP & Google Drive.\nRuang hemat: ${group.formatted_wasted}`);
+                            loadDuplicates(true);
+                            onDuplicatesMerged && onDuplicatesMerged();
                         } catch (err) {
                             Alert.alert('Gagal Menggabungkan', err.message || 'Terjadi kendala saat menggabungkan salinan');
                         } finally {
@@ -106,12 +104,17 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                     onPress: async () => {
                         setMergingAll(true);
                         try {
-                            const res = await ApiService.mergeAllDuplicates();
-                            if (res.success) {
-                                Alert.alert('Pembersihan Selesai', `${res.message}\nTotal ruang dihemat: ${res.formatted_freed}`);
-                                loadDuplicates(true);
-                                onDuplicatesMerged && onDuplicatesMerged();
+                            let removed = 0;
+                            for (const group of duplicateData.groups || []) {
+                                const duplicates = (group.items || []).filter((m) => m.id !== group.keeper_id);
+                                for (const dup of duplicates) {
+                                    await LocalVaultService.deleteLocalMedia(dup, { deleteFromDrive: true });
+                                    removed++;
+                                }
                             }
+                            Alert.alert('Pembersihan Selesai', `${removed} file salinan ganda dibersihkan.\nTotal ruang dihemat: ${duplicateData.formatted_total_wasted}`);
+                            loadDuplicates(true);
+                            onDuplicatesMerged && onDuplicatesMerged();
                         } catch (err) {
                             Alert.alert('Gagal', err.message || 'Terjadi kendala saat menggabungkan semua duplikat');
                         } finally {
@@ -134,11 +137,9 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                     style: 'destructive',
                     onPress: async () => {
                         try {
-                            const res = await ApiService.deleteDuplicate(item.id);
-                            if (res.success) {
-                                loadDuplicates(true);
-                                onDuplicatesMerged && onDuplicatesMerged();
-                            }
+                            await LocalVaultService.deleteLocalMedia(item, { deleteFromDrive: true });
+                            loadDuplicates(true);
+                            onDuplicatesMerged && onDuplicatesMerged();
                         } catch (err) {
                             Alert.alert('Gagal', err.message || 'Tidak dapat menghapus salinan');
                         }

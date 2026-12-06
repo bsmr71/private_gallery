@@ -16,6 +16,7 @@ import { BackgroundSyncService } from './src/services/backgroundSyncService';
 import { SyncService } from './src/services/syncService';
 import { GoogleDriveDirectService } from './src/services/googleDriveDirectService';
 import SyncStatusBar from './src/components/SyncStatusBar';
+import PremiumSplashScreen from './src/components/PremiumSplashScreen';
 
 // Suppress harmless development connection warnings so user screen remains clean
 LogBox.ignoreLogs([
@@ -143,63 +144,20 @@ function MainTabs({ onLogout }) {
 export default function App() {
     const [isAuthenticated, setIsAuthenticated] = useState(false);
     const [initializing, setInitializing] = useState(true);
+    const [splashFinished, setSplashFinished] = useState(false);
     const [isLocked, setIsLocked] = useState(false);
     const [privacyShield, setPrivacyShield] = useState(false);
 
     useEffect(() => {
         // Enforce OS-level FLAG_SECURE: prevents Android task switcher snapshots and screen recording
         ScreenCapture.preventScreenCaptureAsync().catch(() => { });
-        LocalVaultService.init().catch(() => { });
-        checkAuth();
+        (async () => {
+            try {
+                await LocalVaultService.init();
+            } catch (e) { }
+            await checkAuth();
+        })();
     }, []);
-
-    const checkSecuritySync = async () => {
-        try {
-            const token = await StorageService.getToken();
-            if (!token) return;
-
-            const res = await ApiService.getUser();
-            if (res && res.user && res.user.mobile_security) {
-                const sec = res.user.mobile_security;
-                if (sec.pin_sync_requested || sec.pin_reset_requested) {
-                    if (sec.action === 'set_new_pin' && sec.new_master_pin) {
-                        // Apply new PIN configured from Web Dashboard
-                        await SecurityService.applyRemotePins(sec.new_master_pin, sec.new_decoy_pin);
-                        await ApiService.ackPinReset().catch(() => { });
-                        setIsLocked(false);
-                        SecurityService.setAppLocked(false);
-                        Alert.alert(
-                            'PIN Baru Diterapkan',
-                            'PIN keamanan aplikasi ponsel Anda telah berhasil diperbarui langsung dari Web Dashboard.'
-                        );
-                    } else {
-                        // Reset / disable PIN
-                        await SecurityService.resetPinToDefaults();
-                        await ApiService.ackPinReset().catch(() => { });
-                        setIsLocked(false);
-                        SecurityService.setAppLocked(false);
-                        Alert.alert(
-                            'PIN Dinonaktifkan',
-                            'Kunci PIN aplikasi ponsel Anda telah direset dari Web Dashboard.'
-                        );
-                    }
-                }
-            }
-        } catch (err) {
-            if (err?.status === 401) {
-                // Session revoked by Web Dashboard or token expired
-                await StorageService.removeToken();
-                await SecurityService.resetPinToDefaults();
-                setIsAuthenticated(false);
-                setIsLocked(false);
-                SecurityService.setAppLocked(false);
-                Alert.alert(
-                    'Sesi Berakhir',
-                    'Sesi aplikasi mobile ini telah dicabut dari Web Dashboard. Silakan login kembali.'
-                );
-            }
-        }
-    };
 
     const checkAuth = async () => {
         try {
@@ -212,9 +170,9 @@ export default function App() {
                     setIsLocked(true);
                     SecurityService.setAppLocked(true);
                 }
-                // One-time Google Drive credential bootstrap (once cached, mobile is 100% decoupled from server!)
+                // One-time Google Drive credential bootstrap (once cached in Keystore, 100% decoupled from server!)
                 GoogleDriveDirectService.syncCredentialsFromServer().catch(() => { });
-                // Initialize background sync task with OS scheduler
+                // Initialize Native AndroidX WorkManager + MediaStore reactive watcher
                 BackgroundSyncService.init().catch(() => { });
             }
         } catch (e) {
@@ -224,7 +182,7 @@ export default function App() {
         }
     };
 
-    // Auto-Lock & Multitasking Privacy Shield lifecycle & Background Sync
+    // Auto-Lock, Zero-Leak Cache Wipe, Privacy Shield & Native WorkManager Background Handoff
     useEffect(() => {
         if (!isAuthenticated) return;
 
@@ -233,9 +191,11 @@ export default function App() {
                 SecurityService.recordBackgroundTime();
                 setPrivacyShield(true);
 
-                // Immediately trigger sync in background when app is minimized or closed
+                // Hand off pending folder encryption & Drive backup directly to Native AndroidX WorkManager
+                // AND wipe transient decrypted cache files so zero plaintext lingers in background!
                 if (nextAppState === 'background') {
-                    SyncService.triggerAutoSyncIfPending().catch(() => { });
+                    LocalVaultService.wipeTransientDecryptedCache().catch(() => { });
+                    BackgroundSyncService.triggerImmediate().catch(() => { });
                 }
 
                 // Lock SYNCHRONOUSLY before app leaves screen so it is ALREADY locked in background!
@@ -255,13 +215,13 @@ export default function App() {
                     }
                 }
 
-                // Check for remote PIN reset or remote session revoke
-                checkSecuritySync();
+                // Reload vault index from disk in case Native Kotlin WorkManager encrypted/backed up new files while closed!
+                LocalVaultService.reloadFromDisk().then(() => {
+                    SyncService.triggerAutoSyncIfPending().catch(() => { });
+                }).catch(() => { });
 
-                // Trigger sync check on returning to active app
-                SyncService.triggerAutoSyncIfPending().catch(() => { });
-
-                // Refresh Google Drive credentials cache
+                // Re-arm background worker config & refresh Google Drive credentials cache if needed
+                BackgroundSyncService.syncNativeConfig().catch(() => { });
                 GoogleDriveDirectService.syncCredentialsFromServer().catch(() => { });
 
                 // Dismiss privacy shield safely after lock state settles
@@ -301,8 +261,9 @@ export default function App() {
 
     const handleLoginSuccess = async () => {
         setIsAuthenticated(true);
-        // Cache Google Drive credentials immediately after login
+        // Cache Google Drive credentials & arm Native WorkManager immediately after login
         GoogleDriveDirectService.syncCredentialsFromServer().catch(() => { });
+        BackgroundSyncService.init().catch(() => { });
         const lockEn = await SecurityService.isLockEnabled();
         if (lockEn) {
             setIsLocked(true);
@@ -310,67 +271,51 @@ export default function App() {
         }
     };
 
-    if (initializing) {
-        return (
-            <View style={styles.splashContainer}>
-                <StatusBar barStyle="light-content" backgroundColor="#000000" />
-                <View style={styles.splashContent}>
-                    <View style={styles.splashEmblemGlow}>
-                        <Image
-                            source={require('./assets/splash-icon.png')}
-                            style={styles.splashLogo}
-                            resizeMode="contain"
-                        />
-                    </View>
-                    <Text style={styles.splashTitle}>Lumina</Text>
-                    <Text style={styles.splashSubtitle}>Personal Media Vault</Text>
-                </View>
-                <View style={styles.splashFooter}>
-                    <ActivityIndicator size="small" color="#0A84FF" style={{ marginBottom: 12 }} />
-                    <View style={styles.splashSecBadge}>
-                        <SFSymbol name="lock.fill" size={11} color="#30D158" style={{ marginRight: 6 }} />
-                        <Text style={styles.splashSecText}>Terenkripsi Privat AES-256</Text>
-                    </View>
-                </View>
-            </View>
-        );
-    }
-
     return (
         <SafeAreaProvider>
-            <StatusBar barStyle="light-content" backgroundColor="#000000" />
-            {!isAuthenticated ? (
-                <LoginScreen onLoginSuccess={handleLoginSuccess} />
-            ) : (
-                <>
-                    {/* Gallery Navigation Tree - Opaque 0 when locked to completely prevent any frame bleed */}
-                    <View style={[StyleSheet.absoluteFill, { opacity: isLocked ? 0 : 1 }]}>
-                        <NavigationContainer theme={appTheme}>
-                            <StatusBar barStyle="light-content" backgroundColor="#000000" />
-                            <MainTabs onLogout={handleLogout} />
-                        </NavigationContainer>
-                    </View>
-
-                    {/* Global Status Bar Progress Line Docked Above Tab Bar */}
-                    {!isLocked && <SyncStatusBar hidePill={true} />}
-
-                    {/* Layer 3: Recent Apps / Multitasking Privacy Shield */}
-                    {privacyShield && (
-                        <View style={[StyleSheet.absoluteFill, styles.privacyShield]}>
-                            {Platform.OS === 'ios' && (
-                                <BlurView tint="dark" intensity={95} style={StyleSheet.absoluteFill} />
-                            )}
-                            <View style={styles.privacyShieldContent}>
-                                <SFSymbol name="lock.fill" size={48} color="#0A84FF" />
-                                <Text style={styles.privacyShieldTitle}>Brankas Pribadi</Text>
-                                <Text style={styles.privacyShieldSubtitle}>Dilindungi oleh Lumina Vault</Text>
-                            </View>
+            <StatusBar barStyle="light-content" backgroundColor="#050810" />
+            {!initializing && (
+                !isAuthenticated ? (
+                    <LoginScreen onLoginSuccess={handleLoginSuccess} />
+                ) : (
+                    <>
+                        {/* Gallery Navigation Tree - Opaque 0 when locked to completely prevent any frame bleed */}
+                        <View style={[StyleSheet.absoluteFill, { opacity: isLocked ? 0 : 1 }]}>
+                            <NavigationContainer theme={appTheme}>
+                                <StatusBar barStyle="light-content" backgroundColor="#000000" />
+                                <MainTabs onLogout={handleLogout} />
+                            </NavigationContainer>
                         </View>
-                    )}
 
-                    {/* Layer 1, 2, 4: Passcode & Biometric Lock Overlay */}
-                    <AppLockOverlay visible={isLocked} onUnlock={handleUnlock} />
-                </>
+                        {/* Global Status Bar Progress Line Docked Above Tab Bar */}
+                        {!isLocked && <SyncStatusBar hidePill={true} />}
+
+                        {/* Layer 3: Recent Apps / Multitasking Privacy Shield */}
+                        {privacyShield && (
+                            <View style={[StyleSheet.absoluteFill, styles.privacyShield]}>
+                                {Platform.OS === 'ios' && (
+                                    <BlurView tint="dark" intensity={95} style={StyleSheet.absoluteFill} />
+                                )}
+                                <View style={styles.privacyShieldContent}>
+                                    <SFSymbol name="lock.fill" size={48} color="#0A84FF" />
+                                    <Text style={styles.privacyShieldTitle}>Brankas Pribadi</Text>
+                                    <Text style={styles.privacyShieldSubtitle}>Dilindungi oleh Lumina Vault</Text>
+                                </View>
+                            </View>
+                        )}
+
+                        {/* Layer 1, 2, 4: Passcode & Biometric Lock Overlay */}
+                        <AppLockOverlay visible={isLocked} onUnlock={handleUnlock} />
+                    </>
+                )
+            )}
+
+            {/* Flagship 60 FPS Animated Splash Overlay (dissolves cleanly once ready) */}
+            {!splashFinished && (
+                <PremiumSplashScreen
+                    isReady={!initializing}
+                    onFinished={() => setSplashFinished(true)}
+                />
             )}
         </SafeAreaProvider>
     );

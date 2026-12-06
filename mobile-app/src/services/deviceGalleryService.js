@@ -41,12 +41,22 @@ export const DeviceGalleryService = {
         const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
 
         try {
-            // 1. Check if we already have the decrypted local file in LocalVaultService
-            let sourceFileUri = LocalVaultService.getLocalUri(mediaItem.id);
+            // 1. Decrypt local encrypted .enc file via getPlayableLocalUri (works 100% offline & lossless!)
+            let sourceFileUri = await LocalVaultService.getPlayableLocalUri(mediaItem);
+            let createdTempExport = false;
 
-            // 2. If not in local vault, download from cloud to cacheDirectory
+            // 2. If cloud-only (on Google Drive, not yet cached locally), pull to local vault then decrypt
+            if (!sourceFileUri && mediaItem.drive_file_id) {
+                await LocalVaultService.cacheMediaFromCloud(mediaItem);
+                sourceFileUri = await LocalVaultService.getPlayableLocalUri(mediaItem);
+            }
+
+            // 3. Last-resort direct URL fallback if a valid http(s) URL exists
             if (!sourceFileUri) {
                 const rawUrl = mediaItem.download_url || mediaItem.stream_url;
+                if (!rawUrl) {
+                    throw new Error('Berkas belum tersedia secara lokal. Hubungkan ke Google Drive terlebih dahulu.');
+                }
                 const token = MediaUrlHelper.getToken();
                 const resolvedUrl = MediaUrlHelper.resolve(rawUrl);
 
@@ -59,9 +69,10 @@ export const DeviceGalleryService = {
                     throw new Error(`Unduhan gagal dengan status ${res.status}`);
                 }
                 sourceFileUri = res.uri;
+                createdTempExport = true;
             }
 
-            // 3. Save directly to Phone's Public MediaLibrary (Google Photos / Galeri HP)
+            // 4. Save directly to Phone's Public MediaLibrary (Google Photos / Galeri HP)
             try {
                 const hasPermission = await this.requestGalleryPermission();
                 if (hasPermission) {
@@ -79,6 +90,10 @@ export const DeviceGalleryService = {
                         }
                     } catch (albumErr) {
                         console.log('[DeviceGalleryService] Album add notice:', albumErr?.message);
+                    }
+
+                    if (createdTempExport) {
+                        FileSystemLegacy.deleteAsync(sourceFileUri, { idempotent: true }).catch(() => {});
                     }
 
                     return {

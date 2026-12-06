@@ -17,6 +17,49 @@ const GDRIVE_KEYS = {
     FOLDER_SHARED: '@lumina_gdrive_folder_shared_with_admin',
 };
 
+const SECURE_KEY_MAP = {
+    [GDRIVE_KEYS.ACCESS_TOKEN]: 'gdrive_access_token',
+    [GDRIVE_KEYS.REFRESH_TOKEN]: 'gdrive_refresh_token',
+    [GDRIVE_KEYS.CLIENT_ID]: 'gdrive_client_id',
+    [GDRIVE_KEYS.CLIENT_SECRET]: 'gdrive_client_secret',
+    [GDRIVE_KEYS.ADMIN_EMAIL]: 'gdrive_admin_email',
+    [GDRIVE_KEYS.USER_EMAIL]: 'gdrive_user_email',
+    [GDRIVE_KEYS.FOLDER_ID]: 'gdrive_folder_id',
+    [GDRIVE_KEYS.MASTER_FOLDER_ID]: 'gdrive_master_folder_id',
+};
+
+async function setDriveSecret(storageKey, value) {
+    const secKey = SECURE_KEY_MAP[storageKey];
+    if (secKey) {
+        await CryptoService.secureSet(secKey, value);
+    }
+    if (value === null || value === undefined) {
+        await AsyncStorage.removeItem(storageKey).catch(() => { });
+    } else if (!secKey) {
+        await AsyncStorage.setItem(storageKey, String(value)).catch(() => { });
+    } else {
+        // Clear legacy plaintext AsyncStorage copy once mirrored into Android Keystore
+        await AsyncStorage.removeItem(storageKey).catch(() => { });
+    }
+}
+
+async function getDriveSecret(storageKey) {
+    const secKey = SECURE_KEY_MAP[storageKey];
+    if (secKey) {
+        const ksVal = await CryptoService.secureGet(secKey);
+        if (ksVal) return ksVal;
+        // Transparent one-time migration from legacy AsyncStorage -> Android Keystore
+        const legacy = await AsyncStorage.getItem(storageKey).catch(() => null);
+        if (legacy) {
+            await CryptoService.secureSet(secKey, legacy);
+            await AsyncStorage.removeItem(storageKey).catch(() => { });
+            return legacy;
+        }
+        return null;
+    }
+    return await AsyncStorage.getItem(storageKey).catch(() => null);
+}
+
 const DEFAULT_FOLDER_NAME = 'MediaGalleryEncrypted';
 const RESUMABLE_CHUNK_THRESHOLD = 5 * 1024 * 1024; // 5 MB: switch to true resumable chunked uploads
 const RESUMABLE_CHUNK_SIZE = 2 * 1024 * 1024; // 2 MiB (exact multiple of 256 KiB required by Google Drive API)
@@ -48,25 +91,25 @@ export const GoogleDriveDirectService = {
      */
     async syncCredentialsFromServer(force = false) {
         try {
-            const existingRefresh = await AsyncStorage.getItem(GDRIVE_KEYS.REFRESH_TOKEN);
-            const existingMasterFolder = await AsyncStorage.getItem(GDRIVE_KEYS.MASTER_FOLDER_ID);
-            const existingToken = await AsyncStorage.getItem(GDRIVE_KEYS.ACCESS_TOKEN);
+            const existingRefresh = await getDriveSecret(GDRIVE_KEYS.REFRESH_TOKEN);
+            const existingMasterFolder = await getDriveSecret(GDRIVE_KEYS.MASTER_FOLDER_ID);
+            const existingToken = await getDriveSecret(GDRIVE_KEYS.ACCESS_TOKEN);
             if (!force && existingRefresh && existingMasterFolder && existingToken && existingToken !== 'direct_vault_session') {
                 return await this.getValidAccessToken();
             }
 
             const res = await ApiService.request('/vault/drive-token');
             if (res && res.success && res.access_token) {
-                await AsyncStorage.setItem(GDRIVE_KEYS.ACCESS_TOKEN, res.access_token);
+                await setDriveSecret(GDRIVE_KEYS.ACCESS_TOKEN, res.access_token);
                 if (res.folder_id) {
-                    await AsyncStorage.setItem(GDRIVE_KEYS.FOLDER_ID, res.folder_id);
-                    await AsyncStorage.setItem(GDRIVE_KEYS.MASTER_FOLDER_ID, res.folder_id);
+                    await setDriveSecret(GDRIVE_KEYS.FOLDER_ID, res.folder_id);
+                    await setDriveSecret(GDRIVE_KEYS.MASTER_FOLDER_ID, res.folder_id);
                 }
-                if (res.refresh_token) await AsyncStorage.setItem(GDRIVE_KEYS.REFRESH_TOKEN, res.refresh_token);
-                if (res.client_id) await AsyncStorage.setItem(GDRIVE_KEYS.CLIENT_ID, res.client_id);
-                if (res.client_secret) await AsyncStorage.setItem(GDRIVE_KEYS.CLIENT_SECRET, res.client_secret);
-                if (res.account_email) await AsyncStorage.setItem(GDRIVE_KEYS.USER_EMAIL, res.account_email);
-                if (res.admin_email) await AsyncStorage.setItem(GDRIVE_KEYS.ADMIN_EMAIL, res.admin_email);
+                if (res.refresh_token) await setDriveSecret(GDRIVE_KEYS.REFRESH_TOKEN, res.refresh_token);
+                if (res.client_id) await setDriveSecret(GDRIVE_KEYS.CLIENT_ID, res.client_id);
+                if (res.client_secret) await setDriveSecret(GDRIVE_KEYS.CLIENT_SECRET, res.client_secret);
+                if (res.account_email) await setDriveSecret(GDRIVE_KEYS.USER_EMAIL, res.account_email);
+                if (res.admin_email) await setDriveSecret(GDRIVE_KEYS.ADMIN_EMAIL, res.admin_email);
                 if (!res.account_email) {
                     await this.fetchUserProfile(res.access_token).catch(() => {});
                 }
@@ -87,9 +130,9 @@ export const GoogleDriveDirectService = {
      */
     async refreshAccessTokenDirectly() {
         try {
-            const refreshToken = await AsyncStorage.getItem(GDRIVE_KEYS.REFRESH_TOKEN);
-            const clientId = await AsyncStorage.getItem(GDRIVE_KEYS.CLIENT_ID);
-            const clientSecret = await AsyncStorage.getItem(GDRIVE_KEYS.CLIENT_SECRET);
+            const refreshToken = await getDriveSecret(GDRIVE_KEYS.REFRESH_TOKEN);
+            const clientId = await getDriveSecret(GDRIVE_KEYS.CLIENT_ID);
+            const clientSecret = await getDriveSecret(GDRIVE_KEYS.CLIENT_SECRET);
 
             if (!refreshToken || !clientId) return null;
 
@@ -110,7 +153,7 @@ export const GoogleDriveDirectService = {
             if (res.ok) {
                 const data = await res.json();
                 if (data.access_token) {
-                    await AsyncStorage.setItem(GDRIVE_KEYS.ACCESS_TOKEN, data.access_token);
+                    await setDriveSecret(GDRIVE_KEYS.ACCESS_TOKEN, data.access_token);
                     return data.access_token;
                 }
             }
@@ -121,10 +164,10 @@ export const GoogleDriveDirectService = {
     },
 
     /**
-     * Get active access token (cached locally, or refreshed directly from Google, or one-time bootstrap)
+     * Get active access token (cached in Android Keystore, or refreshed directly from Google)
      */
     async getValidAccessToken() {
-        let token = await AsyncStorage.getItem(GDRIVE_KEYS.ACCESS_TOKEN);
+        let token = await getDriveSecret(GDRIVE_KEYS.ACCESS_TOKEN);
         if (!token || token === 'direct_vault_session') {
             token = await this.refreshAccessTokenDirectly();
         }
@@ -137,8 +180,8 @@ export const GoogleDriveDirectService = {
     async getConnectionInfo() {
         try {
             const token = await this.getValidAccessToken();
-            const email = await AsyncStorage.getItem(GDRIVE_KEYS.USER_EMAIL);
-            const folderId = await AsyncStorage.getItem(GDRIVE_KEYS.FOLDER_ID);
+            const email = await getDriveSecret(GDRIVE_KEYS.USER_EMAIL);
+            const folderId = await getDriveSecret(GDRIVE_KEYS.FOLDER_ID);
             const folderName = (await AsyncStorage.getItem(GDRIVE_KEYS.FOLDER_NAME)) || DEFAULT_FOLDER_NAME;
 
             return {
@@ -153,12 +196,14 @@ export const GoogleDriveDirectService = {
     },
 
     /**
-     * Save OAuth tokens & user profile
+     * Save OAuth tokens & user profile securely into Android Hardware Keystore
      */
-    async saveAuth(accessToken, refreshToken = null, email = null) {
-        if (accessToken) await AsyncStorage.setItem(GDRIVE_KEYS.ACCESS_TOKEN, accessToken);
-        if (refreshToken) await AsyncStorage.setItem(GDRIVE_KEYS.REFRESH_TOKEN, refreshToken);
-        if (email) await AsyncStorage.setItem(GDRIVE_KEYS.USER_EMAIL, email);
+    async saveAuth(accessToken, refreshToken = null, email = null, clientId = null, clientSecret = null) {
+        if (accessToken) await setDriveSecret(GDRIVE_KEYS.ACCESS_TOKEN, accessToken);
+        if (refreshToken) await setDriveSecret(GDRIVE_KEYS.REFRESH_TOKEN, refreshToken);
+        if (email) await setDriveSecret(GDRIVE_KEYS.USER_EMAIL, email);
+        if (clientId) await setDriveSecret(GDRIVE_KEYS.CLIENT_ID, clientId);
+        if (clientSecret) await setDriveSecret(GDRIVE_KEYS.CLIENT_SECRET, clientSecret);
     },
 
     /**
@@ -167,8 +212,8 @@ export const GoogleDriveDirectService = {
      */
     async isAdminAccount() {
         try {
-            const adminEmail = ((await AsyncStorage.getItem(GDRIVE_KEYS.ADMIN_EMAIL)) || 'ombismar@gmail.com').toLowerCase();
-            const userEmail = ((await AsyncStorage.getItem(GDRIVE_KEYS.USER_EMAIL)) || '').toLowerCase();
+            const adminEmail = ((await getDriveSecret(GDRIVE_KEYS.ADMIN_EMAIL)) || 'ombismar@gmail.com').toLowerCase();
+            const userEmail = ((await getDriveSecret(GDRIVE_KEYS.USER_EMAIL)) || '').toLowerCase();
             if (!userEmail) return false;
             return userEmail === adminEmail || userEmail === 'bismar71@gmail.com' || userEmail === 'ombismar@gmail.com';
         } catch (e) {
@@ -177,14 +222,14 @@ export const GoogleDriveDirectService = {
     },
 
     /**
-     * Disconnect Google Drive (clears user-specific tokens and personal folder ID)
+     * Disconnect Google Drive (clears user-specific tokens and personal folder ID from Keystore)
      */
     async disconnect() {
-        await AsyncStorage.removeItem(GDRIVE_KEYS.ACCESS_TOKEN);
-        await AsyncStorage.removeItem(GDRIVE_KEYS.REFRESH_TOKEN);
-        await AsyncStorage.removeItem(GDRIVE_KEYS.USER_EMAIL);
-        await AsyncStorage.removeItem(GDRIVE_KEYS.FOLDER_ID);
-        await AsyncStorage.removeItem(GDRIVE_KEYS.FOLDER_SHARED);
+        await setDriveSecret(GDRIVE_KEYS.ACCESS_TOKEN, null);
+        await setDriveSecret(GDRIVE_KEYS.REFRESH_TOKEN, null);
+        await setDriveSecret(GDRIVE_KEYS.USER_EMAIL, null);
+        await setDriveSecret(GDRIVE_KEYS.FOLDER_ID, null);
+        await AsyncStorage.removeItem(GDRIVE_KEYS.FOLDER_SHARED).catch(() => {});
     },
 
     /**
@@ -198,7 +243,7 @@ export const GoogleDriveDirectService = {
             if (res.ok) {
                 const info = await res.json();
                 if (info.email) {
-                    await AsyncStorage.setItem(GDRIVE_KEYS.USER_EMAIL, info.email);
+                    await setDriveSecret(GDRIVE_KEYS.USER_EMAIL, info.email);
                     return info.email;
                 }
             }
@@ -213,30 +258,28 @@ export const GoogleDriveDirectService = {
      */
     async setCustomFolderId(folderId) {
         if (!folderId) {
-            await AsyncStorage.removeItem(GDRIVE_KEYS.FOLDER_ID);
+            await setDriveSecret(GDRIVE_KEYS.FOLDER_ID, null);
         } else {
-            await AsyncStorage.setItem(GDRIVE_KEYS.FOLDER_ID, folderId.trim());
+            await setDriveSecret(GDRIVE_KEYS.FOLDER_ID, folderId.trim());
         }
     },
 
     /**
      * Automatically share the user's vault folder with the Admin Google Drive email (ombismar@gmail.com).
-     * This grants the Admin full access to view, open, and sync media without consuming any of the Admin's storage quota!
      */
     async shareFolderWithAdmin(folderId, accessToken) {
         if (!folderId || !accessToken) return;
         try {
-            const adminEmail = (await AsyncStorage.getItem(GDRIVE_KEYS.ADMIN_EMAIL)) || 'ombismar@gmail.com';
-            const userEmail = await AsyncStorage.getItem(GDRIVE_KEYS.USER_EMAIL);
+            const adminEmail = (await getDriveSecret(GDRIVE_KEYS.ADMIN_EMAIL)) || 'ombismar@gmail.com';
+            const userEmail = await getDriveSecret(GDRIVE_KEYS.USER_EMAIL);
 
-            // If the folder owner is already the admin, no need to self-share
             if (userEmail && userEmail.toLowerCase() === adminEmail.toLowerCase()) {
                 return;
             }
 
             const isAlreadyShared = await AsyncStorage.getItem(GDRIVE_KEYS.FOLDER_SHARED);
             if (isAlreadyShared === folderId) {
-                return; // Already shared
+                return;
             }
 
             const res = await fetch(
@@ -257,25 +300,17 @@ export const GoogleDriveDirectService = {
 
             if (res.ok || res.status === 409 || res.status === 400) {
                 await AsyncStorage.setItem(GDRIVE_KEYS.FOLDER_SHARED, folderId);
-                console.log(`[GoogleDriveDirect] Vault folder successfully shared with admin (${adminEmail})`);
             }
         } catch (e) {
             console.warn('[GoogleDriveDirect] Auto-share folder with admin error:', e);
         }
     },
 
-    /**
-     * Ensure the target encrypted vault folder exists on Google Drive.
-     * - Admin account: uses the locked central MASTER_FOLDER_ID.
-     * - Other users: ALWAYS use their own isolated personal FOLDER_ID (never sees Admin's photos),
-     *   and their personal folder is automatically shared one-way with Admin.
-     */
     async ensureVaultFolder(accessToken) {
         const isAdmin = await this.isAdminAccount();
-        const masterFolderId = isAdmin ? await AsyncStorage.getItem(GDRIVE_KEYS.MASTER_FOLDER_ID) : null;
-        const userFolderId = await AsyncStorage.getItem(GDRIVE_KEYS.FOLDER_ID);
+        const masterFolderId = isAdmin ? await getDriveSecret(GDRIVE_KEYS.MASTER_FOLDER_ID) : null;
+        const userFolderId = await getDriveSecret(GDRIVE_KEYS.FOLDER_ID);
 
-        // Admin prioritizes locked MASTER_FOLDER_ID; Non-admin strictly uses their own personal FOLDER_ID
         const cachedFolderId = isAdmin ? (masterFolderId || userFolderId) : userFolderId;
 
         if (cachedFolderId) {
@@ -288,7 +323,7 @@ export const GoogleDriveDirectService = {
                     const checkData = await checkRes.json();
                     if (!checkData.trashed) {
                         if (isAdmin && !masterFolderId) {
-                            await AsyncStorage.setItem(GDRIVE_KEYS.MASTER_FOLDER_ID, cachedFolderId);
+                            await setDriveSecret(GDRIVE_KEYS.MASTER_FOLDER_ID, cachedFolderId);
                         }
                         if (!isAdmin) {
                             await this.shareFolderWithAdmin(cachedFolderId, accessToken);
@@ -297,7 +332,6 @@ export const GoogleDriveDirectService = {
                     }
                 }
             } catch (e) {
-                // Offline or transient check error: trust cached folder ID
                 return cachedFolderId;
             }
         }
@@ -305,8 +339,6 @@ export const GoogleDriveDirectService = {
         const folderName = (await AsyncStorage.getItem(GDRIVE_KEYS.FOLDER_NAME)) || DEFAULT_FOLDER_NAME;
 
         try {
-            // Non-admin users MUST search/create strictly in their OWN personal Drive ('me' in owners)
-            // so they never accidentally read or share Admin's private folder!
             const ownerFilter = isAdmin ? '' : " and 'me' in owners";
             const ownQuery = `name='${folderName}' and mimeType='application/vnd.google-apps.folder' and trashed=false${ownerFilter}`;
             let searchRes = await fetch(
@@ -318,9 +350,9 @@ export const GoogleDriveDirectService = {
                 const data = await searchRes.json();
                 if (data.files && data.files.length > 0) {
                     const fId = data.files[0].id;
-                    await AsyncStorage.setItem(GDRIVE_KEYS.FOLDER_ID, fId);
+                    await setDriveSecret(GDRIVE_KEYS.FOLDER_ID, fId);
                     if (isAdmin) {
-                        await AsyncStorage.setItem(GDRIVE_KEYS.MASTER_FOLDER_ID, fId);
+                        await setDriveSecret(GDRIVE_KEYS.MASTER_FOLDER_ID, fId);
                     } else {
                         await this.shareFolderWithAdmin(fId, accessToken);
                     }
@@ -328,7 +360,6 @@ export const GoogleDriveDirectService = {
                 }
             }
 
-            // Create new personal folder in the user's own Drive if not found
             const createRes = await fetch('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true', {
                 method: 'POST',
                 headers: {
@@ -343,9 +374,9 @@ export const GoogleDriveDirectService = {
 
             if (createRes.ok) {
                 const created = await createRes.json();
-                await AsyncStorage.setItem(GDRIVE_KEYS.FOLDER_ID, created.id);
+                await setDriveSecret(GDRIVE_KEYS.FOLDER_ID, created.id);
                 if (isAdmin) {
-                    await AsyncStorage.setItem(GDRIVE_KEYS.MASTER_FOLDER_ID, created.id);
+                    await setDriveSecret(GDRIVE_KEYS.MASTER_FOLDER_ID, created.id);
                 } else {
                     await this.shareFolderWithAdmin(created.id, accessToken);
                 }
@@ -407,8 +438,7 @@ export const GoogleDriveDirectService = {
      * Upload small file or metadata manifest (.meta) directly to Google Drive
      */
     async uploadSmallFile(fileName, contentString, mimeType = 'application/json', targetFolderId = null) {
-        const info = await this.getConnectionInfo();
-        const token = await AsyncStorage.getItem(GDRIVE_KEYS.ACCESS_TOKEN);
+        const token = await this.getValidAccessToken();
         if (!token) throw new Error('Google Drive belum terhubung di aplikasi mobile');
 
         const folderId = targetFolderId || await this.ensureVaultFolder(token);
@@ -955,15 +985,24 @@ export const GoogleDriveDirectService = {
             }
         );
 
-        // 2. Upload thumbnail if available for videos
+        // 2. Upload ENCRYPTED video thumbnail (Zero-Knowledge Drive: thumb_<base>.enc!)
         let thumbDriveId = null;
+        let thumbIsEncrypted = false;
         if (isVideo && fileAsset.thumbnailUri) {
+            const tempEncThumbUri = `${FileSystemLegacy.cacheDirectory}enc_thumb_${baseName}.enc`;
             try {
                 onProgress && onProgress(88);
-                const thumbRemoteName = `thumb_${baseName}.jpg`;
-                thumbDriveId = await this.uploadEncryptedFile(fileAsset.thumbnailUri, thumbRemoteName, null, targetFolderId);
+                if (CryptoService.isNativeCryptoAvailable()) {
+                    await CryptoService.encryptFile(fileAsset.thumbnailUri, tempEncThumbUri);
+                    thumbDriveId = await this.uploadEncryptedFile(tempEncThumbUri, `thumb_${baseName}.enc`, null, targetFolderId);
+                    thumbIsEncrypted = true;
+                } else {
+                    thumbDriveId = await this.uploadEncryptedFile(fileAsset.thumbnailUri, `thumb_${baseName}.jpg`, null, targetFolderId);
+                }
             } catch (tErr) {
                 console.warn('[GoogleDriveDirect] Thumbnail upload warning:', tErr);
+            } finally {
+                try { await FileSystemLegacy.deleteAsync(tempEncThumbUri, { idempotent: true }); } catch (e) {}
             }
         }
 
@@ -977,14 +1016,17 @@ export const GoogleDriveDirectService = {
         const manifest = {
             media_file_id: driveFileId,
             thumb_drive_id: thumbDriveId,
+            thumb_is_encrypted: thumbIsEncrypted,
             original_filename: originalName,
             title: cleanTitle,
             type: isVideo ? 'video' : 'image',
             mime_type: mimeType,
             size: fileSize,
+            sha256: fileAsset.sha256 || null,
             album_name: albumName || null,
-            created_at: new Date().toISOString(),
-            is_favorite: false,
+            created_at: fileAsset.createdAt || new Date().toISOString(),
+            is_favorite: Boolean(fileAsset.isFavorite),
+            is_hidden_vault: Boolean(fileAsset.isHiddenVault),
             is_encrypted: isAlreadyEnc,
         };
 
@@ -998,7 +1040,7 @@ export const GoogleDriveDirectService = {
         }
 
         const metaRemoteName = `${baseName}.meta`;
-        await this.uploadSmallFile(metaRemoteName, metaPayload, 'application/json', targetFolderId);
+        const metaDriveId = await this.uploadSmallFile(metaRemoteName, metaPayload, 'application/json', targetFolderId);
 
         // 4. Save to Local Vault so media is instantly available offline in Lumina mobile
         onProgress && onProgress(96);
@@ -1011,6 +1053,8 @@ export const GoogleDriveDirectService = {
                     mimeType,
                     {
                         driveFileId,
+                        thumbDriveId,
+                        metaDriveId,
                         filename: originalName,
                         albumName: albumName || null,
                         localThumbUri: fileAsset.thumbnailUri || null,
@@ -1023,14 +1067,121 @@ export const GoogleDriveDirectService = {
             }
         }
 
-        // 5. Decoupled architecture: Mobile does NOT call Laravel server;
-        //    Web server independently syncs from the central Google Drive vault folder.
         onProgress && onProgress(100);
 
         return {
             driveFileId,
             thumbDriveId,
+            metaDriveId,
             manifest,
         };
+    },
+
+    /**
+     * Permanently delete a single file ID on Google Drive (handles 401 refresh cleanly).
+     */
+    async deleteFileOnDrive(fileId) {
+        if (!fileId) return false;
+        let token = await this.getValidAccessToken();
+        if (!token) return false;
+
+        const doDelete = async (authToken) => {
+            return await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?supportsAllDrives=true`, {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${authToken}` },
+            });
+        };
+
+        let res = await doDelete(token);
+        if (res.status === 401) {
+            const refreshed = await this.refreshAccessTokenDirectly();
+            if (refreshed) res = await doDelete(refreshed);
+        }
+        return res.ok || res.status === 404;
+    },
+
+    /**
+     * Delete a media item's .enc, thumbnail, and .meta files directly on Google Drive.
+     */
+    async deleteMediaFilesOnDrive({ driveFileId, thumbDriveId = null, metaDriveId = null } = {}) {
+        const targets = [driveFileId, thumbDriveId, metaDriveId].filter(Boolean);
+        let ok = true;
+        for (const id of targets) {
+            try {
+                const deleted = await this.deleteFileOnDrive(id);
+                if (!deleted) ok = false;
+            } catch (e) {
+                ok = false;
+            }
+        }
+        return ok;
+    },
+
+    /**
+     * Move a Google Drive file into a new album subfolder (addParents / removeParents).
+     */
+    async moveFileToFolder(fileId, newParentFolderId) {
+        if (!fileId || !newParentFolderId) return false;
+        let token = await this.getValidAccessToken();
+        if (!token) return false;
+
+        const getParents = async (authToken) => {
+            return await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?fields=parents&supportsAllDrives=true`, {
+                headers: { Authorization: `Bearer ${authToken}` },
+            });
+        };
+
+        let metaRes = await getParents(token);
+        if (metaRes.status === 401) {
+            const refreshed = await this.refreshAccessTokenDirectly();
+            if (refreshed) {
+                token = refreshed;
+                metaRes = await getParents(token);
+            }
+        }
+        if (!metaRes.ok) return false;
+
+        const metaData = await metaRes.json();
+        const prevParents = Array.isArray(metaData.parents) ? metaData.parents.join(',') : '';
+        if (prevParents === newParentFolderId) return true;
+
+        const params = new URLSearchParams({
+            addParents: newParentFolderId,
+            supportsAllDrives: 'true',
+        });
+        if (prevParents) params.set('removeParents', prevParents);
+
+        const patchRes = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?${params.toString()}`, {
+            method: 'PATCH',
+            headers: { Authorization: `Bearer ${token}` },
+        });
+        return patchRes.ok;
+    },
+
+    /**
+     * Update an existing .meta file directly on Google Drive (favorite, rename, album, hidden vault).
+     */
+    async updateSmallFile(fileId, contentString, mimeType = 'application/json') {
+        if (!fileId) return false;
+        let token = await this.getValidAccessToken();
+        if (!token) return false;
+
+        const doPatch = async (authToken) => {
+            return await fetch(`https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media&supportsAllDrives=true`, {
+                method: 'PATCH',
+                headers: {
+                    Authorization: `Bearer ${authToken}`,
+                    'Content-Type': mimeType,
+                },
+                body: contentString,
+            });
+        };
+
+        let res = await doPatch(token);
+        if (res.status === 401) {
+            const refreshed = await this.refreshAccessTokenDirectly();
+            if (refreshed) res = await doPatch(refreshed);
+        }
+        return res.ok;
     },
 };

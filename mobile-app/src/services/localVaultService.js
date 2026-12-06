@@ -9,6 +9,7 @@ import { CryptoService } from './cryptoService';
 const VAULT_DIR = `${FileSystemLegacy.documentDirectory}vault_storage/`;
 const INDEX_FILE = `${VAULT_DIR}.vault_index.json`;
 const CATALOG_FILE = `${VAULT_DIR}.vault_catalog.json`;
+const ALBUMS_FILE = `${VAULT_DIR}.vault_albums.json`;
 const INDEX_KEY = '@vault_local_files_index';
 const CATALOG_KEY = '@vault_offline_catalog';
 const STATS_KEY = '@vault_offline_stats';
@@ -303,6 +304,78 @@ export const LocalVaultService = {
             console.warn('[LocalVaultService] Init error:', err);
             isInitialized = true;
         }
+    },
+
+    /**
+     * Reload vault index from disk (call when returning from background after native Kotlin WorkManager ran!).
+     */
+    async reloadFromDisk() {
+        try {
+            const idxFileInfo = await FileSystemLegacy.getInfoAsync(INDEX_FILE);
+            if (!idxFileInfo.exists) return;
+            const rawFileIndex = await FileSystemLegacy.readAsStringAsync(INDEX_FILE);
+            if (!rawFileIndex) return;
+            const parsed = JSON.parse(rawFileIndex);
+            if (!Array.isArray(parsed)) return;
+
+            const nextMap = new Map();
+            for (const item of parsed) {
+                if (item && item.localUri && (!item.size || item.size >= 512)) {
+                    nextMap.set(String(item.mediaId), item);
+                    if (item.driveFileId) nextMap.set(String(item.driveFileId), item);
+                }
+            }
+            localFilesMap = nextMap;
+            isInitialized = true;
+            notifyListeners();
+        } catch (err) {
+            console.warn('[LocalVaultService] reloadFromDisk warning:', err?.message || err);
+        }
+    },
+
+    /**
+     * ZERO-LEAK INVARIANT: Wipe all transient decrypted plaintext files (photos/videos)
+     * from cacheDirectory & memory cache whenever the app locks or goes to background!
+     */
+    async wipeTransientDecryptedCache() {
+        try {
+            const cacheDir = FileSystemLegacy.cacheDirectory;
+            if (!cacheDir) return 0;
+            const files = await FileSystemLegacy.readDirectoryAsync(cacheDir);
+            let wiped = 0;
+            const prefixes = ['transient_play_', 'thumb_dec_', 'export_', 'vid_dl_', 'sync_stg_', 'dl_gd_', 'dl_srv_'];
+            for (const f of files) {
+                if (prefixes.some((p) => f.startsWith(p))) {
+                    try {
+                        await FileSystemLegacy.deleteAsync(`${cacheDir}${f}`, { idempotent: true });
+                        wiped++;
+                    } catch (e) { }
+                }
+            }
+            try {
+                const { Image: ExpoImage } = require('expo-image');
+                if (ExpoImage?.clearMemoryCache) await ExpoImage.clearMemoryCache();
+            } catch (e) { }
+            if (wiped > 0) {
+                console.log(`[LocalVaultService] Auto-wiped ${wiped} transient decrypted cache file(s)`);
+            }
+            return wiped;
+        } catch (err) {
+            return 0;
+        }
+    },
+
+    /**
+     * Find an existing vault entry by exact SHA-256 content hash to prevent duplicate encryption.
+     */
+    findBySha256(sha256) {
+        if (!sha256) return null;
+        for (const entry of localFilesMap.values()) {
+            if (entry && entry.sha256 && entry.sha256 === sha256) {
+                return entry;
+            }
+        }
+        return null;
     },
 
     /**
@@ -795,7 +868,7 @@ export const LocalVaultService = {
      * 1) Real local files stored in private vault_storage/ (100% offline), AND
      * 2) Cached Google Drive catalog items (with drive_file_id, NEVER legacy gallery.bsmrlab.com server placeholders!)
      */
-    async getOfflineMediaCatalog({ albumId = null, filterTab = 'all' } = {}) {
+    async getOfflineMediaCatalog({ albumId = null, filterTab = 'all', includeHidden = false, onlyHidden = false } = {}) {
         await this.init();
 
         const seenLocalUris = new Set();
@@ -809,6 +882,10 @@ export const LocalVaultService = {
             if (entry.driveFileId) seenDriveIds.add(String(entry.driveFileId));
 
             const itemData = entry.itemData || {};
+            const isHidden = Boolean(entry.isHiddenVault || itemData.is_hidden_vault);
+            if (onlyHidden && !isHidden) return;
+            if (!onlyHidden && !includeHidden && isHidden) return;
+
             const isVideo = Boolean(
                 (entry.mimeType && entry.mimeType.includes('video')) ||
                 itemData.type === 'video' ||
@@ -819,7 +896,7 @@ export const LocalVaultService = {
                 : (!isVideo && !entry.isEncrypted && !entry.localUri.endsWith('.enc') ? entry.localUri : null);
             const safePlayable = (!entry.isEncrypted && !entry.localUri.endsWith('.enc')) ? entry.localUri : null;
             const albumName = entry.albumName || itemData.album_name || (itemData.album && itemData.album.name) || null;
-            const resolvedAlbumId = itemData.album_id || (albumName ? `local_${albumName.toLowerCase()}` : null);
+            const resolvedAlbumId = albumName ? `local_${albumName.toLowerCase()}` : (itemData.album_id || null);
 
             const backupStatus = resolveBackupStatus(entry);
             const cleanRemoteThumb = upgradeDriveThumbnailUrl(itemData.thumbnail_url);
@@ -828,6 +905,9 @@ export const LocalVaultService = {
                 id: String(entry.driveFileId || entry.mediaId || idStr),
                 local_media_id: String(entry.mediaId || idStr),
                 drive_file_id: entry.driveFileId || itemData.drive_file_id || null,
+                thumb_drive_id: entry.thumbDriveId || itemData.thumb_drive_id || null,
+                meta_drive_id: entry.metaDriveId || itemData.meta_drive_id || null,
+                sha256: entry.sha256 || itemData.sha256 || null,
                 title: itemData.title || (entry.filename || `Media #${idStr}`).replace(/\.[^.]+$/, ''),
                 original_filename: entry.filename || itemData.original_filename || `media_${idStr}`,
                 type: isVideo ? 'video' : 'image',
@@ -836,8 +916,9 @@ export const LocalVaultService = {
                 thumbnail_url: safeThumb || cleanRemoteThumb,
                 stream_url: safePlayable,
                 download_url: safePlayable,
-                is_favorite: Boolean(itemData.is_favorite),
-                created_at: itemData.created_at || new Date(entry.cachedAt || Date.now()).toISOString(),
+                is_favorite: Boolean(entry.isFavorite || itemData.is_favorite),
+                is_hidden_vault: isHidden,
+                created_at: itemData.created_at || new Date(entry.capturedAt || entry.cachedAt || Date.now()).toISOString(),
                 formatted_date: itemData.formatted_date || '',
                 album_id: resolvedAlbumId,
                 album_name: albumName,
@@ -849,7 +930,7 @@ export const LocalVaultService = {
                 is_encrypted: Boolean(entry.isEncrypted),
                 localUri: entry.localUri,
                 localThumbUri: safeThumb,
-                _cachedAt: entry.cachedAt || 0,
+                _cachedAt: entry.capturedAt || entry.cachedAt || 0,
             });
         });
 
@@ -867,6 +948,10 @@ export const LocalVaultService = {
                         if (seenDriveIds.has(dId)) continue;
                         seenDriveIds.add(dId);
 
+                        const isHidden = Boolean(it.is_hidden_vault);
+                        if (onlyHidden && !isHidden) continue;
+                        if (!onlyHidden && !includeHidden && isHidden) continue;
+
                         const cleanThumb = upgradeDriveThumbnailUrl(it.thumbnail_url);
                         list.push({
                             ...it,
@@ -878,6 +963,7 @@ export const LocalVaultService = {
                             backup_status: 'cloud_only',
                             pending_backup: false,
                             is_locally_cached: false,
+                            is_hidden_vault: isHidden,
                         });
                     }
                 }
@@ -972,6 +1058,8 @@ export const LocalVaultService = {
 
             let finalTargetUri = targetUri;
             let isEncrypted = Boolean(extraMeta.alreadyEncrypted);
+            let computedSha256 = extraMeta.sha256 || (extraMeta.itemData && extraMeta.itemData.sha256) || null;
+            let originalPlainSize = sourceInfo.size || 0;
 
             if (extraMeta.alreadyEncrypted) {
                 // File downloaded from Drive is already AES-256-GCM .enc
@@ -980,19 +1068,29 @@ export const LocalVaultService = {
                 finalTargetUri = encTargetUri;
                 isEncrypted = true;
             } else if (CryptoService.isNativeCryptoAvailable() && !extraMeta.skipEncryption) {
-                // Encrypt at-rest using AES-256-GCM hardware acceleration
+                // STRICT FAIL-SAFE ENCRYPTION: Never silently fall back to plaintext!
+                // Encrypt at-rest using 1MB streaming AES-256-GCM while computing SHA-256 in a single pass.
                 const encTargetUri = `${VAULT_DIR}vault_${mediaId}_${Date.now()}.enc`;
-                try {
-                    await CryptoService.encryptFile(sourceUri, encTargetUri);
-                    finalTargetUri = encTargetUri;
-                    isEncrypted = true;
-                } catch (encErr) {
-                    console.warn('[LocalVaultService] Native encryption failed, fallback to copy:', encErr);
-                    await FileSystemLegacy.copyAsync({ from: sourceUri, to: targetUri });
-                    finalTargetUri = targetUri;
+                const encRes = await CryptoService.encryptFileWithHash(sourceUri, encTargetUri);
+                finalTargetUri = encRes.uri || encTargetUri;
+                computedSha256 = encRes.sha256 || computedSha256;
+                if (encRes.plaintextSize > 0) originalPlainSize = encRes.plaintextSize;
+                isEncrypted = true;
+
+                // Deduplication guard: if an identical SHA-256 already exists in local vault, avoid creating duplicate!
+                if (computedSha256 && !extraMeta.allowDuplicate) {
+                    const existingDup = this.findBySha256(computedSha256);
+                    if (existingDup && existingDup.localUri && existingDup.localUri !== finalTargetUri) {
+                        const existingInfo = await FileSystemLegacy.getInfoAsync(existingDup.localUri);
+                        if (existingInfo.exists) {
+                            try { await FileSystemLegacy.deleteAsync(finalTargetUri, { idempotent: true }); } catch (e) { }
+                            console.log(`[LocalVaultService] Deduplicated identical file (${originalFilename}) -> existing ${existingDup.mediaId}`);
+                            return existingDup.localUri;
+                        }
+                    }
                 }
             } else {
-                // Sandbox copy fallback
+                // Only allowed on platforms without native crypto module (e.g. Expo Go dev)
                 await FileSystemLegacy.copyAsync({
                     from: sourceUri,
                     to: targetUri,
@@ -1055,21 +1153,33 @@ export const LocalVaultService = {
             const driveId = extraMeta.driveFileId || null;
             const pendingBackup = extraMeta.pendingBackup !== undefined ? Boolean(extraMeta.pendingBackup) : !driveId;
             const backupStatus = driveId ? 'backed_up' : (pendingBackup ? 'pending_backup' : 'backed_up');
-            const cleanTitle = (originalFilename || safeName).replace(/\.[^.]+$/, '');
+            const cleanTitle = (originalFilename || safeName).replace(/\.enc$/i, '').replace(/\.[^.]+$/, '');
             const resolvedMime = mimeType || (isVideo ? 'video/mp4' : 'image/jpeg');
+
+            // Preserve original file capture/modification timestamp instead of overwriting with "now"
+            const rawCapturedMs = extraMeta.capturedAt
+                || (extraMeta.itemData && extraMeta.itemData.created_at ? new Date(extraMeta.itemData.created_at).getTime() : 0)
+                || (sourceInfo.modificationTime ? Math.round(sourceInfo.modificationTime * 1000) : 0)
+                || Date.now();
+            const safeCapturedMs = Number.isFinite(rawCapturedMs) && rawCapturedMs > 0 ? rawCapturedMs : Date.now();
+            const resolvedCreatedAt = (extraMeta.itemData && extraMeta.itemData.created_at) || new Date(safeCapturedMs).toISOString();
 
             const catalogItem = {
                 id: String(driveId || mediaId),
                 local_media_id: String(mediaId),
                 drive_file_id: driveId,
+                thumb_drive_id: extraMeta.thumbDriveId || (extraMeta.itemData && extraMeta.itemData.thumb_drive_id) || null,
+                meta_drive_id: extraMeta.metaDriveId || (extraMeta.itemData && extraMeta.itemData.meta_drive_id) || null,
+                sha256: computedSha256,
                 title: (extraMeta.itemData && extraMeta.itemData.title) || cleanTitle,
                 original_filename: originalFilename || safeName,
                 type: isVideo ? 'video' : 'image',
                 mime_type: resolvedMime,
-                size: sourceInfo.size || 0,
+                size: originalPlainSize,
                 album_name: extraMeta.albumName || (extraMeta.itemData && extraMeta.itemData.album_name) || null,
-                created_at: (extraMeta.itemData && extraMeta.itemData.created_at) || new Date().toISOString(),
+                created_at: resolvedCreatedAt,
                 is_favorite: Boolean(extraMeta.itemData && extraMeta.itemData.is_favorite),
+                is_hidden_vault: Boolean(extraMeta.isHiddenVault || (extraMeta.itemData && extraMeta.itemData.is_hidden_vault)),
                 pending_backup: pendingBackup,
                 backup_status: backupStatus,
                 is_local_only: !driveId,
@@ -1079,15 +1189,21 @@ export const LocalVaultService = {
             const entry = {
                 mediaId: String(mediaId),
                 driveFileId: driveId,
+                thumbDriveId: catalogItem.thumb_drive_id,
+                metaDriveId: catalogItem.meta_drive_id,
+                sha256: computedSha256,
                 localUri: finalTargetUri,
                 localThumbUri: savedThumbUri,
                 thumbVersion: savedThumbVersion,
                 filename: originalFilename || safeName,
                 albumName: catalogItem.album_name,
-                size: sourceInfo.size || 0,
+                size: originalPlainSize,
                 mimeType: resolvedMime,
+                capturedAt: safeCapturedMs,
                 cachedAt: Date.now(),
                 isEncrypted: isEncrypted,
+                isFavorite: Boolean(catalogItem.is_favorite),
+                isHiddenVault: Boolean(catalogItem.is_hidden_vault),
                 pendingBackup: pendingBackup,
                 backupStatus: backupStatus,
                 backupRetryCount: 0,
@@ -1193,7 +1309,7 @@ export const LocalVaultService = {
      * Mark a local-first vault entry as successfully backed up to Google Drive.
      * NEVER deletes the local file — keeps it intact for 100% offline access.
      */
-    async markBackedUp(localMediaId, driveFileId, thumbDriveId = null) {
+    async markBackedUp(localMediaId, driveFileId, thumbDriveId = null, metaDriveId = null) {
         if (!localMediaId || !driveFileId) return;
         await this.init();
         const key = String(localMediaId);
@@ -1205,7 +1321,8 @@ export const LocalVaultService = {
             id: String(driveFileId),
             local_media_id: String(entry.mediaId || key),
             drive_file_id: String(driveFileId),
-            thumb_drive_id: thumbDriveId || (entry.itemData && entry.itemData.thumb_drive_id) || null,
+            thumb_drive_id: thumbDriveId || entry.thumbDriveId || (entry.itemData && entry.itemData.thumb_drive_id) || null,
+            meta_drive_id: metaDriveId || entry.metaDriveId || (entry.itemData && entry.itemData.meta_drive_id) || null,
             pending_backup: false,
             backup_status: 'backed_up',
             backup_error: null,
@@ -1215,6 +1332,8 @@ export const LocalVaultService = {
         const updatedEntry = {
             ...entry,
             driveFileId: String(driveFileId),
+            thumbDriveId: updatedItemData.thumb_drive_id,
+            metaDriveId: updatedItemData.meta_drive_id,
             pendingBackup: false,
             backupStatus: 'backed_up',
             backupRetryCount: 0,
@@ -1269,11 +1388,25 @@ export const LocalVaultService = {
                                 (mediaItem.original_filename && mediaItem.original_filename.endsWith('.enc'))
                             );
 
-                            // Extract real video thumbnail locally if video is plaintext, or download thumb_drive_id
+                            // Extract real video thumbnail locally if video is plaintext, or download/decrypt thumb_drive_id
                             if (isVideo && mediaItem.thumb_drive_id) {
                                 try {
-                                    tempThumbPath = `${FileSystemLegacy.cacheDirectory}dl_gd_th_${idStr}.jpg`;
-                                    await GoogleDriveDirectService.downloadFileDirectly(mediaItem.thumb_drive_id, tempThumbPath);
+                                    const rawThumbTemp = `${FileSystemLegacy.cacheDirectory}dl_gd_th_raw_${idStr}`;
+                                    await GoogleDriveDirectService.downloadFileDirectly(mediaItem.thumb_drive_id, rawThumbTemp);
+                                    const thumbOutPath = `${FileSystemLegacy.cacheDirectory}dl_gd_th_${idStr}.jpg`;
+                                    if (mediaItem.thumb_is_encrypted && CryptoService.isNativeCryptoAvailable()) {
+                                        try {
+                                            await CryptoService.decryptFile(rawThumbTemp, thumbOutPath);
+                                            tempThumbPath = thumbOutPath;
+                                        } catch (decThumbErr) {
+                                            tempThumbPath = rawThumbTemp;
+                                        }
+                                        if (tempThumbPath !== rawThumbTemp) {
+                                            FileSystemLegacy.deleteAsync(rawThumbTemp, { idempotent: true }).catch(() => { });
+                                        }
+                                    } else {
+                                        tempThumbPath = rawThumbTemp;
+                                    }
                                 } catch (thErr) {
                                     tempThumbPath = null;
                                 }
@@ -1421,21 +1554,500 @@ export const LocalVaultService = {
     },
 
     /**
-     * Delete a specific media file from local vault
+     * =========================================================================
+     * 100% OFFLINE-FIRST LOCAL CRUD & DIRECT GOOGLE DRIVE SYNC METHODS
+     * (Replaces all broken gallery.bsmrlab.com API calls across the app!)
+     * =========================================================================
      */
-    async deleteLocalMedia(mediaId) {
-        if (!mediaId) return;
-        const idStr = String(mediaId);
-        const entry = localFilesMap.get(idStr);
+
+    async _removeIdsFromCatalogFile(idsToRemove) {
+        if (!idsToRemove || idsToRemove.size === 0) return;
+        try {
+            const catInfo = await FileSystemLegacy.getInfoAsync(CATALOG_FILE);
+            if (!catInfo.exists) return;
+            const raw = await FileSystemLegacy.readAsStringAsync(CATALOG_FILE);
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) return;
+            const filtered = parsed.filter((it) => {
+                if (!it) return false;
+                return !idsToRemove.has(String(it.id)) && !idsToRemove.has(String(it.drive_file_id || '')) && !idsToRemove.has(String(it.local_media_id || ''));
+            });
+            await FileSystemLegacy.writeAsStringAsync(CATALOG_FILE, JSON.stringify(filtered));
+        } catch (e) { }
+    },
+
+    async _updateCatalogFileItem(idOrDriveId, patch) {
+        try {
+            const catInfo = await FileSystemLegacy.getInfoAsync(CATALOG_FILE);
+            if (!catInfo.exists) return;
+            const raw = await FileSystemLegacy.readAsStringAsync(CATALOG_FILE);
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) return;
+            const target = String(idOrDriveId);
+            let changed = false;
+            const updated = parsed.map((it) => {
+                if (it && (String(it.id) === target || String(it.drive_file_id || '') === target || String(it.local_media_id || '') === target)) {
+                    changed = true;
+                    return { ...it, ...patch };
+                }
+                return it;
+            });
+            if (changed) {
+                await FileSystemLegacy.writeAsStringAsync(CATALOG_FILE, JSON.stringify(updated));
+            }
+        } catch (e) { }
+    },
+
+    /**
+     * Delete a specific media file from local vault (and optionally permanently from Google Drive!).
+     * Cleans up .enc, thumb_v2_*, legacy thumb_*, local index, and cached Drive catalog cleanly.
+     */
+    async deleteLocalMedia(mediaIdOrItem, options = {}) {
+        const { deleteFromDrive = false } = options || {};
+        if (!mediaIdOrItem) return false;
+        await this.init();
+
+        const entry = this._resolveEntry(mediaIdOrItem);
+        const objItem = typeof mediaIdOrItem === 'object' ? mediaIdOrItem : null;
+        const driveId = entry?.driveFileId || objItem?.drive_file_id || null;
+        const thumbDriveId = entry?.thumbDriveId || objItem?.thumb_drive_id || null;
+        const metaDriveId = entry?.metaDriveId || objItem?.meta_drive_id || null;
+
+        // 1. Delete from Google Drive directly if requested
+        if (deleteFromDrive && driveId) {
+            try {
+                const { GoogleDriveDirectService } = require('./googleDriveDirectService');
+                await GoogleDriveDirectService.deleteMediaFilesOnDrive({
+                    driveFileId: driveId,
+                    thumbDriveId,
+                    metaDriveId,
+                    originalFilename: entry?.filename || objItem?.original_filename || null,
+                });
+            } catch (gdErr) {
+                console.warn('[LocalVaultService] Drive delete warning:', gdErr?.message || gdErr);
+            }
+        }
+
+        // 2. Delete local vault files (.enc + all thumbnail versions)
+        const idsToRemove = new Set();
+        if (typeof mediaIdOrItem === 'string' || typeof mediaIdOrItem === 'number') {
+            idsToRemove.add(String(mediaIdOrItem));
+        } else if (objItem) {
+            if (objItem.id) idsToRemove.add(String(objItem.id));
+            if (objItem.local_media_id) idsToRemove.add(String(objItem.local_media_id));
+            if (objItem.drive_file_id) idsToRemove.add(String(objItem.drive_file_id));
+        }
 
         if (entry) {
+            if (entry.mediaId) idsToRemove.add(String(entry.mediaId));
+            if (entry.driveFileId) idsToRemove.add(String(entry.driveFileId));
             try {
-                await FileSystemLegacy.deleteAsync(entry.localUri, { idempotent: true });
+                if (entry.localUri) await FileSystemLegacy.deleteAsync(entry.localUri, { idempotent: true });
+                if (entry.localThumbUri && entry.localThumbUri !== entry.localUri) {
+                    await FileSystemLegacy.deleteAsync(entry.localThumbUri, { idempotent: true });
+                }
             } catch (e) { }
-            localFilesMap.delete(idStr);
+
+            for (const [k, v] of Array.from(localFilesMap.entries())) {
+                if (v && v.localUri === entry.localUri) {
+                    localFilesMap.delete(k);
+                }
+            }
             await this._persistIndex();
-            console.log(`[LocalVaultService] Deleted media ${idStr} from local vault`);
         }
+
+        // 3. Remove from cached Drive catalog only when deleting from Drive OR if it was local-only
+        if (deleteFromDrive || !driveId) {
+            await this._removeIdsFromCatalogFile(idsToRemove);
+        }
+
+        notifyListeners();
+        return true;
+    },
+
+    /**
+     * Toggle Favorite 100% locally (0ms offline) and sync .meta to Google Drive in background if online.
+     */
+    async toggleFavoriteLocal(mediaIdOrItem) {
+        await this.init();
+        const entry = this._resolveEntry(mediaIdOrItem);
+        const objItem = typeof mediaIdOrItem === 'object' ? mediaIdOrItem : null;
+        const targetId = entry?.mediaId || objItem?.id || String(mediaIdOrItem);
+
+        const currentFav = Boolean(entry ? (entry.isFavorite || entry.itemData?.is_favorite) : objItem?.is_favorite);
+        const nextFav = !currentFav;
+
+        if (entry) {
+            entry.isFavorite = nextFav;
+            entry.itemData = { ...(entry.itemData || {}), is_favorite: nextFav };
+            localFilesMap.set(String(entry.mediaId), entry);
+            if (entry.driveFileId) localFilesMap.set(String(entry.driveFileId), entry);
+            await this._persistIndex();
+        }
+
+        await this._updateCatalogFileItem(targetId, { is_favorite: nextFav });
+        if (entry?.driveFileId) {
+            this._syncMetadataToDriveBackground(entry).catch(() => { });
+        }
+        notifyListeners();
+        return { success: true, is_favorite: nextFav };
+    },
+
+    /**
+     * Rename media title 100% locally (0ms offline) + background .meta update on Google Drive.
+     */
+    async renameMediaLocal(mediaIdOrItem, newTitle) {
+        const trimmed = (newTitle || '').trim();
+        if (!trimmed) return { success: false };
+        await this.init();
+        const entry = this._resolveEntry(mediaIdOrItem);
+        const objItem = typeof mediaIdOrItem === 'object' ? mediaIdOrItem : null;
+        const targetId = entry?.mediaId || objItem?.id || String(mediaIdOrItem);
+
+        if (entry) {
+            entry.itemData = { ...(entry.itemData || {}), title: trimmed };
+            localFilesMap.set(String(entry.mediaId), entry);
+            if (entry.driveFileId) localFilesMap.set(String(entry.driveFileId), entry);
+            await this._persistIndex();
+        }
+
+        await this._updateCatalogFileItem(targetId, { title: trimmed });
+        if (entry?.driveFileId) {
+            this._syncMetadataToDriveBackground(entry).catch(() => { });
+        }
+        notifyListeners();
+        return { success: true, title: trimmed };
+    },
+
+    /**
+     * Lock/unlock media items into the offline Hidden Sub-Vault ("Brankas Terkunci").
+     */
+    async setHiddenVaultLocal(mediaIds, isHidden = true) {
+        if (!Array.isArray(mediaIds) || mediaIds.length === 0) return { success: false, count: 0 };
+        await this.init();
+        let count = 0;
+
+        for (const id of mediaIds) {
+            const entry = this._resolveEntry(id);
+            if (entry) {
+                entry.isHiddenVault = Boolean(isHidden);
+                entry.itemData = { ...(entry.itemData || {}), is_hidden_vault: Boolean(isHidden) };
+                localFilesMap.set(String(entry.mediaId), entry);
+                if (entry.driveFileId) localFilesMap.set(String(entry.driveFileId), entry);
+                count++;
+                if (entry.driveFileId) {
+                    this._syncMetadataToDriveBackground(entry).catch(() => { });
+                }
+            }
+            await this._updateCatalogFileItem(id, { is_hidden_vault: Boolean(isHidden) });
+        }
+
+        await this._persistIndex();
+        notifyListeners();
+        return {
+            success: true,
+            count,
+            message: isHidden
+                ? `${count} media berhasil disembunyikan ke Brankas Terkunci (Offline).`
+                : `${count} media dikembalikan ke Galeri Utama.`,
+        };
+    },
+
+    /**
+     * Local persistent album registry (supports empty user-created albums 100% offline!).
+     */
+    async _readSavedAlbumNames() {
+        try {
+            const info = await FileSystemLegacy.getInfoAsync(ALBUMS_FILE);
+            if (!info.exists) return [];
+            const raw = await FileSystemLegacy.readAsStringAsync(ALBUMS_FILE);
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed.filter((n) => typeof n === 'string' && n.trim()) : [];
+        } catch (e) {
+            return [];
+        }
+    },
+
+    async createLocalAlbum(albumName) {
+        const clean = (albumName || '').trim();
+        if (!clean) throw new Error('Nama album tidak boleh kosong');
+        await this.init();
+        const existing = await this._readSavedAlbumNames();
+        if (!existing.some((n) => n.toLowerCase() === clean.toLowerCase())) {
+            existing.push(clean);
+            await FileSystemLegacy.writeAsStringAsync(ALBUMS_FILE, JSON.stringify(existing));
+        }
+
+        // Best-effort create matching subfolder on Google Drive when online
+        try {
+            const { GoogleDriveDirectService } = require('./googleDriveDirectService');
+            const token = await GoogleDriveDirectService.getValidAccessToken();
+            if (token) {
+                const rootId = await GoogleDriveDirectService.ensureVaultFolder(token);
+                if (rootId) {
+                    await GoogleDriveDirectService.ensureSubfolder(rootId, clean, token);
+                }
+            }
+        } catch (e) { }
+
+        notifyListeners();
+        return { success: true, album: { id: `local_${clean.toLowerCase()}`, name: clean, media_count: 0 } };
+    },
+
+    async getLocalAlbums() {
+        await this.init();
+        const items = await this.getOfflineMediaCatalog();
+        const savedNames = await this._readSavedAlbumNames();
+        const map = new Map();
+
+        for (const name of savedNames) {
+            const key = `local_${name.toLowerCase()}`;
+            map.set(key, {
+                id: key,
+                name,
+                media_count: 0,
+                cover_url: null,
+                cover_media_id: null,
+            });
+        }
+
+        for (const item of items) {
+            const name = (item.album_name || '').trim();
+            if (!name) continue;
+            const key = `local_${name.toLowerCase()}`;
+            if (!map.has(key)) {
+                map.set(key, {
+                    id: key,
+                    name,
+                    media_count: 1,
+                    cover_url: this.getLocalThumbUri(item) || item.thumbnail_url || null,
+                    cover_media_id: item,
+                });
+            } else {
+                const rec = map.get(key);
+                rec.media_count += 1;
+                if (!rec.cover_url) {
+                    rec.cover_url = this.getLocalThumbUri(item) || item.thumbnail_url || null;
+                    rec.cover_media_id = item;
+                }
+            }
+        }
+
+        return Array.from(map.values()).sort((a, b) => b.media_count - a.media_count || a.name.localeCompare(b.name));
+    },
+
+    /**
+     * Move or Copy media items into an album 100% offline + move Drive folder in background.
+     */
+    async moveOrCopyToAlbumLocal(mediaIds, targetAlbumName, mode = 'move') {
+        if (!Array.isArray(mediaIds) || mediaIds.length === 0) return { success: false, error: 'Tidak ada media dipilih' };
+        await this.init();
+        const cleanAlbum = targetAlbumName ? String(targetAlbumName).trim() : null;
+        if (cleanAlbum) {
+            await this.createLocalAlbum(cleanAlbum).catch(() => { });
+        }
+        const targetAlbumId = cleanAlbum ? `local_${cleanAlbum.toLowerCase()}` : null;
+        let processed = 0;
+
+        for (const id of mediaIds) {
+            const entry = this._resolveEntry(id);
+            if (mode === 'copy' && entry && entry.localUri) {
+                // Duplicate encrypted local entry into target album
+                const copyId = `local_copy_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+                const copyEncUri = `${VAULT_DIR}vault_${copyId}.enc`;
+                try {
+                    await FileSystemLegacy.copyAsync({ from: entry.localUri, to: copyEncUri });
+                    let copyThumbUri = null;
+                    if (entry.localThumbUri && entry.localThumbUri !== entry.localUri) {
+                        copyThumbUri = `${VAULT_DIR}thumb_v${THUMB_VERSION}_${copyId}.jpg`;
+                        await FileSystemLegacy.copyAsync({ from: entry.localThumbUri, to: copyThumbUri }).catch(() => { copyThumbUri = null; });
+                    }
+                    const copiedEntry = {
+                        ...entry,
+                        mediaId: copyId,
+                        driveFileId: null,
+                        thumbDriveId: null,
+                        metaDriveId: null,
+                        localUri: copyEncUri,
+                        localThumbUri: copyThumbUri,
+                        albumName: cleanAlbum,
+                        pendingBackup: true,
+                        backupStatus: 'pending_backup',
+                        cachedAt: Date.now(),
+                        itemData: {
+                            ...(entry.itemData || {}),
+                            id: copyId,
+                            local_media_id: copyId,
+                            drive_file_id: null,
+                            album_id: targetAlbumId,
+                            album_name: cleanAlbum,
+                            pending_backup: true,
+                            backup_status: 'pending_backup',
+                        },
+                    };
+                    localFilesMap.set(copyId, copiedEntry);
+                    processed++;
+                } catch (cErr) { }
+            } else {
+                // Move item into target album locally + move on Drive
+                if (entry) {
+                    entry.albumName = cleanAlbum;
+                    entry.itemData = {
+                        ...(entry.itemData || {}),
+                        album_id: targetAlbumId,
+                        album_name: cleanAlbum,
+                    };
+                    localFilesMap.set(String(entry.mediaId), entry);
+                    if (entry.driveFileId) {
+                        localFilesMap.set(String(entry.driveFileId), entry);
+                        this._moveDriveEntryToAlbumBackground(entry, cleanAlbum).catch(() => { });
+                    }
+                    processed++;
+                }
+                await this._updateCatalogFileItem(id, { album_id: targetAlbumId, album_name: cleanAlbum });
+            }
+        }
+
+        await this._persistIndex();
+        notifyListeners();
+        return {
+            success: true,
+            target_album_id: targetAlbumId,
+            target_album_name: cleanAlbum || 'Tanpa Album',
+            message: mode === 'copy'
+                ? `${processed} media berhasil disalin ke album "${cleanAlbum || 'Tanpa Album'}".`
+                : `${processed} media berhasil dipindahkan ke album "${cleanAlbum || 'Tanpa Album'}".`,
+        };
+    },
+
+    async _moveDriveEntryToAlbumBackground(entry, targetAlbumName) {
+        try {
+            const { GoogleDriveDirectService } = require('./googleDriveDirectService');
+            const token = await GoogleDriveDirectService.getValidAccessToken();
+            if (!token || !entry.driveFileId) return;
+            const rootId = await GoogleDriveDirectService.ensureVaultFolder(token);
+            if (!rootId) return;
+            const destFolderId = targetAlbumName
+                ? await GoogleDriveDirectService.ensureSubfolder(rootId, targetAlbumName, token)
+                : rootId;
+            await GoogleDriveDirectService.moveFileToFolder(entry.driveFileId, destFolderId);
+            if (entry.thumbDriveId) {
+                await GoogleDriveDirectService.moveFileToFolder(entry.thumbDriveId, destFolderId).catch(() => { });
+            }
+            if (entry.metaDriveId) {
+                await GoogleDriveDirectService.moveFileToFolder(entry.metaDriveId, destFolderId).catch(() => { });
+            }
+            await this._syncMetadataToDriveBackground(entry);
+        } catch (e) { }
+    },
+
+    async _syncMetadataToDriveBackground(entry) {
+        try {
+            if (!entry || !entry.driveFileId || !entry.metaDriveId) return;
+            const { GoogleDriveDirectService } = require('./googleDriveDirectService');
+            const manifest = {
+                media_file_id: entry.driveFileId,
+                thumb_drive_id: entry.thumbDriveId || entry.itemData?.thumb_drive_id || null,
+                original_filename: entry.filename,
+                title: entry.itemData?.title || entry.filename,
+                type: (entry.mimeType && entry.mimeType.includes('video')) ? 'video' : 'image',
+                mime_type: entry.mimeType || 'image/jpeg',
+                size: entry.size || 0,
+                sha256: entry.sha256 || null,
+                album_name: entry.albumName || null,
+                created_at: entry.itemData?.created_at || new Date(entry.capturedAt || entry.cachedAt || Date.now()).toISOString(),
+                is_favorite: Boolean(entry.isFavorite || entry.itemData?.is_favorite),
+                is_hidden_vault: Boolean(entry.isHiddenVault || entry.itemData?.is_hidden_vault),
+                is_encrypted: Boolean(entry.isEncrypted),
+            };
+            let payload = JSON.stringify(manifest);
+            if (entry.isEncrypted && CryptoService.isNativeCryptoAvailable()) {
+                try { payload = await CryptoService.encryptMetadata(manifest); } catch (e) { }
+            }
+            await GoogleDriveDirectService.updateSmallFile(entry.metaDriveId, payload);
+        } catch (e) { }
+    },
+
+    /**
+     * Instant 0ms offline search across local encrypted vault & cached Drive catalog.
+     */
+    async searchLocalCatalog(queryText) {
+        const q = (queryText || '').trim().toLowerCase();
+        if (!q || SecurityService.isDecoyMode()) return [];
+        const all = await this.getOfflineMediaCatalog();
+        return all.filter((it) => {
+            const hay = [
+                it.title,
+                it.original_filename,
+                it.album_name,
+                it.type === 'video' ? 'video mp4' : 'foto photo image gambar',
+                it.created_at,
+                it.formatted_date,
+            ].filter(Boolean).join(' ').toLowerCase();
+            return hay.includes(q);
+        });
+    },
+
+    /**
+     * 100% Offline local duplicate detector using SHA-256 (or exact size + normalized filename fallback).
+     */
+    async findLocalDuplicates() {
+        await this.init();
+        const items = await this.getOfflineMediaCatalog({ includeHidden: false });
+        const byKey = new Map();
+
+        for (const it of items) {
+            const normName = String(it.original_filename || it.title || '').replace(/\.enc$/i, '').toLowerCase().trim();
+            const key = it.sha256
+                ? `sha:${it.sha256}`
+                : (it.size > 0 && normName ? `sig:${it.size}_${normName}` : null);
+            if (!key) continue;
+            if (!byKey.has(key)) byKey.set(key, []);
+            byKey.get(key).push(it);
+        }
+
+        const formatBytes = (b) => {
+            if (!b || b <= 0) return '0 B';
+            if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+            if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+            return `${(b / 1024).toFixed(1)} KB`;
+        };
+
+        const groups = [];
+        let totalCopies = 0;
+        let totalWasted = 0;
+
+        for (const [groupKey, groupItems] of byKey.entries()) {
+            if (groupItems.length < 2) continue;
+            // Prefer keeping backed-up + local item as primary keeper
+            groupItems.sort((a, b) => {
+                const scoreA = (a.drive_file_id ? 2 : 0) + (a.is_locally_cached ? 1 : 0);
+                const scoreB = (b.drive_file_id ? 2 : 0) + (b.is_locally_cached ? 1 : 0);
+                return scoreB - scoreA;
+            });
+            const keeper = groupItems[0];
+            const extraCount = groupItems.length - 1;
+            const wasted = groupItems.slice(1).reduce((acc, it) => acc + (Number(it.size) || 0), 0);
+            totalCopies += extraCount;
+            totalWasted += wasted;
+
+            groups.push({
+                group_key: groupKey,
+                keeper_id: keeper.id,
+                items: groupItems,
+                wasted_bytes: wasted,
+                formatted_wasted: formatBytes(wasted),
+            });
+        }
+
+        return {
+            success: true,
+            duplicate_groups_count: groups.length,
+            total_duplicate_copies: totalCopies,
+            total_wasted_bytes: totalWasted,
+            formatted_total_wasted: formatBytes(totalWasted),
+            groups,
+        };
     },
 
     /**
@@ -1540,6 +2152,77 @@ export const LocalVaultService = {
                 throw new Error('Akun Google Drive belum terhubung di HP. Silakan hubungkan Google Drive terlebih dahulu.');
             }
 
+            // Branch A: If caller selected specific items (multi-select "Cache App"), download ONLY those items!
+            if (Array.isArray(items) && items.length > 0) {
+                const targetItems = items;
+                const total = targetItems.length;
+                let completed = 0;
+                let skipped = 0;
+                let failed = 0;
+
+                const pending = targetItems.filter((it) => {
+                    if (this.hasLocalMedia(it)) {
+                        skipped++;
+                        completed++;
+                        return false;
+                    }
+                    return true;
+                });
+
+                this._downloadProgress = {
+                    current: completed,
+                    total,
+                    percentage: Math.round((completed / Math.max(1, total)) * 100),
+                    activeFilename: pending.length > 0 ? 'Mengunduh berkas terpilih...' : 'Semua sudah tersimpan',
+                };
+                onProgress && onProgress(this._downloadProgress);
+
+                if (pending.length === 0) {
+                    this._isDownloadingAll = false;
+                    onComplete && onComplete({ successCount: 0, total, skippedCount: skipped, failedCount: 0, cancelled: false });
+                    return;
+                }
+
+                const CONCURRENCY = 3;
+                let index = 0;
+                const downloadWorker = async () => {
+                    while (!this._downloadCancelled && index < pending.length) {
+                        const it = pending[index++];
+                        if (!it) break;
+                        const filename = it.original_filename || it.title || `media_${it.id}`;
+                        try {
+                            const ok = await this._downloadItemToLocalVault(it);
+                            if (!ok) failed++;
+                        } catch (itemErr) {
+                            failed++;
+                        } finally {
+                            completed++;
+                            this._downloadProgress = {
+                                current: completed,
+                                total,
+                                percentage: Math.round((completed / Math.max(1, total)) * 100),
+                                activeFilename: filename,
+                            };
+                            onProgress && onProgress(this._downloadProgress);
+                        }
+                    }
+                };
+
+                await Promise.all(Array.from({ length: Math.min(CONCURRENCY, pending.length) }, () => downloadWorker()));
+                await this._persistIndex();
+
+                this._isDownloadingAll = false;
+                onComplete && onComplete({
+                    successCount: completed - skipped - failed,
+                    total,
+                    skippedCount: skipped,
+                    failedCount: failed,
+                    cancelled: this._downloadCancelled,
+                });
+                return;
+            }
+
+            // Branch B: Full / Album Direct-to-Google-Drive download
             this._downloadProgress = {
                 current: 0,
                 total: 1,
@@ -1593,104 +2276,6 @@ export const LocalVaultService = {
                 cancelled: this._downloadCancelled,
             });
             return;
-
-            let completed = 0;
-            let skipped = 0;
-            let failed = 0;
-
-            const token = MediaUrlHelper.getToken();
-
-            // Filter out items already cached in local vault (smart ID + drive_file_id check)
-            const pending = targetItems.filter((it) => {
-                if (this.hasLocalMedia(it)) {
-                    skipped++;
-                    completed++;
-                    return false;
-                }
-                return true;
-            });
-
-            this._downloadProgress = {
-                current: completed,
-                total,
-                percentage: Math.round((completed / total) * 100),
-                activeFilename: pending.length > 0 ? 'Menyiapkan berkas...' : 'Semua sudah tersimpan',
-            };
-            onProgress && onProgress(this._downloadProgress);
-
-            if (pending.length === 0) {
-                this._isDownloadingAll = false;
-                onComplete && onComplete({ successCount: 0, total, skippedCount: skipped, failedCount: 0, cancelled: false });
-                return;
-            }
-
-            // Concurrency pool helper (concurrency = 3 workers)
-            const CONCURRENCY = 3;
-            let index = 0;
-
-            const downloadWorker = async () => {
-                while (!this._downloadCancelled) {
-                    let it = null;
-                    if (index < pending.length) {
-                        it = pending[index++];
-                    } else {
-                        break;
-                    }
-                    if (!it) break;
-
-                    const idStr = String(it.id);
-                    const isVideo = Boolean(
-                        (it.mime_type && it.mime_type.includes('video')) ||
-                        it.type === 'video' ||
-                        (it.original_filename && it.original_filename.match(/\.(mp4|mov|m4v)$/i))
-                    );
-                    const ext = isVideo ? 'mp4' : 'jpg';
-                    const filename = it.original_filename || it.title || `media_${idStr}.${ext}`;
-
-                    this._downloadProgress = {
-                        current: completed,
-                        total,
-                        percentage: Math.round((completed / total) * 100),
-                        activeFilename: filename,
-                    };
-                    onProgress && onProgress(this._downloadProgress);
-
-                    try {
-                        const ok = await this._downloadItemToLocalVault(it);
-                        if (!ok) {
-                            failed++;
-                        }
-                    } catch (itemErr) {
-                        console.warn(`[LocalVaultService] Failed downloading ${idStr}:`, itemErr);
-                        failed++;
-                    } finally {
-                        completed++;
-                        this._downloadProgress = {
-                            current: completed,
-                            total,
-                            percentage: Math.round((completed / total) * 100),
-                            activeFilename: filename,
-                        };
-                        onProgress && onProgress(this._downloadProgress);
-                    }
-                }
-            };
-
-            const workers = Array.from({ length: Math.min(CONCURRENCY, pending.length) }, () => downloadWorker());
-            await Promise.all(workers);
-
-            await this._persistIndex();
-
-            this._isDownloadingAll = false;
-            const cancelled = this._downloadCancelled;
-
-            onComplete && onComplete({
-                successCount: completed - skipped - failed,
-                total,
-                skippedCount: skipped,
-                failedCount: failed,
-                cancelled,
-            });
         } catch (err) {
             this._isDownloadingAll = false;
             console.error('[LocalVaultService] Download all error:', err);

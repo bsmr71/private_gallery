@@ -16,7 +16,7 @@ import {
 import { BlurView } from 'expo-blur';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { THEME } from '../constants/theme';
-import { ApiService } from '../services/api';
+import { LocalVaultService } from '../services/localVaultService';
 import SecureImage from './SecureImage';
 import SFSymbol from './SFSymbol';
 
@@ -40,12 +40,11 @@ export default function AlbumPickerModal({
     const fetchAlbums = useCallback(async () => {
         try {
             setLoading(true);
-            const res = await ApiService.getAlbums();
-            if (res && res.success) {
-                setAlbums(res.data || []);
-            }
+            // 100% Local-First album list (works completely offline!)
+            const localAlbums = await LocalVaultService.getLocalAlbums();
+            setAlbums(localAlbums || []);
         } catch (e) {
-            console.warn('Failed to fetch albums', e);
+            console.warn('Failed to fetch local albums', e);
         } finally {
             setLoading(false);
         }
@@ -68,12 +67,10 @@ export default function AlbumPickerModal({
 
         setProcessing(true);
         try {
-            let res;
-            if (mode === 'move') {
-                res = await ApiService.moveMedia(mediaIds, albumId, newName);
-            } else {
-                res = await ApiService.copyMedia(mediaIds, albumId, newName);
-            }
+            const matchedAlbum = albumId ? albums.find((a) => String(a.id) === String(albumId)) : null;
+            const resolvedAlbumName = newName ? newName.trim() : (matchedAlbum ? matchedAlbum.name : null);
+
+            const res = await LocalVaultService.moveOrCopyToAlbumLocal(mediaIds, resolvedAlbumName, mode);
 
             if (res && res.success) {
                 Alert.alert(

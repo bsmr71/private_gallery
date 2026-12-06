@@ -439,6 +439,10 @@ export default function LibraryScreen({ route, navigation }) {
     useEffect(() => {
         const subscription = AppState.addEventListener('change', (nextAppState) => {
             if (nextAppState === 'active') {
+                // Reload disk index first so any items encrypted/backed up by Native Kotlin WorkManager appear immediately!
+                LocalVaultService.reloadFromDisk().then(() => {
+                    fetchMedia(1, true);
+                }).catch(() => {});
                 checkConnectivity();
                 runAutoSync();
             }
@@ -524,25 +528,34 @@ export default function LibraryScreen({ route, navigation }) {
 
     const handleBatchDelete = () => {
         if (selectedIds.length === 0) return;
+        const selectedItems = displayedItems.filter((it) => selectedIds.includes(it.id));
+
+        const executeDelete = async (deleteFromDrive) => {
+            try {
+                for (const item of selectedItems) {
+                    await LocalVaultService.deleteLocalMedia(item, { deleteFromDrive });
+                }
+                setSelectedIds([]);
+                setIsSelectMode(false);
+                fetchMedia(1, true);
+            } catch (e) {
+                Alert.alert('Gagal', 'Tidak dapat menghapus item terpilih');
+            }
+        };
+
         Alert.alert(
-            'Hapus Terpilih?',
-            `Apakah Anda yakin ingin menghapus ${selectedIds.length} foto/video yang dipilih?`,
+            `Hapus ${selectedItems.length} Media Terpilih?`,
+            'Pilih cakupan penghapusan:',
             [
                 { text: 'Batal', style: 'cancel' },
                 {
-                    text: 'Hapus',
+                    text: 'Hapus di HP Saja (Tetap di Drive)',
+                    onPress: () => executeDelete(false),
+                },
+                {
+                    text: 'Hapus Permanen (HP & Drive)',
                     style: 'destructive',
-                    onPress: async () => {
-                        try {
-                            await ApiService.batchDelete(selectedIds);
-                            selectedIds.forEach((id) => LocalVaultService.deleteLocalMedia(id));
-                            setSelectedIds([]);
-                            setIsSelectMode(false);
-                            fetchMedia(1, true);
-                        } catch (e) {
-                            Alert.alert('Gagal', 'Tidak dapat menghapus item terpilih');
-                        }
-                    },
+                    onPress: () => executeDelete(true),
                 },
             ]
         );
@@ -611,17 +624,17 @@ export default function LibraryScreen({ route, navigation }) {
     const handleLockSelectedToVault = async () => {
         if (selectedIds.length === 0) return;
         Alert.alert(
-            'Kunci ke Brankas?',
-            `Pindahkan ${selectedIds.length} foto/video ke Brankas Terkunci? Media ini akan disembunyikan dari galeri utama dan hanya bisa dibuka dengan Password & OTP.`,
+            'Kunci ke Brankas Tersembunyi?',
+            `Pindahkan ${selectedIds.length} foto/video ke Brankas Terkunci (Offline)? Media ini akan disembunyikan dari galeri utama dan hanya bisa dibuka dengan PIN khusus di tab Album → Brankas Terkunci.`,
             [
                 { text: 'Batal', style: 'cancel' },
                 {
                     text: 'Kunci Sekarang',
                     onPress: async () => {
                         try {
-                            const res = await ApiService.lockMediaToVault(selectedIds);
+                            const res = await LocalVaultService.setHiddenVaultLocal(selectedIds, true);
                             if (res.success) {
-                                Alert.alert('Berhasil Dikunci', res.message);
+                                Alert.alert('Berhasil Dikunci 🔒', res.message);
                                 setMediaItems((prev) => prev.filter((m) => !selectedIds.includes(m.id)));
                                 setSelectedIds([]);
                                 setIsSelectMode(false);
@@ -638,43 +651,31 @@ export default function LibraryScreen({ route, navigation }) {
     const handleDownloadAlbum = () => {
         if (!activeAlbum || albumDownloading) return;
         if (displayedItems.length === 0) {
-            Alert.alert('Album Kosong', 'Tidak ada foto atau video dalam album ini untuk diunduh.');
+            Alert.alert('Album Kosong', 'Tidak ada foto atau video dalam album ini untuk diekspor.');
             return;
         }
 
         Alert.alert(
-            'Unduh Album (.zip)',
-            `Unduh seluruh ${displayedItems.length} foto & video dalam album "${activeAlbum.name}" sebagai file ZIP?`,
+            'Ekspor Album ke Galeri HP',
+            `Ekspor seluruh ${displayedItems.length} foto & video dalam album "${activeAlbum.name}" ke Galeri HP (100% lokal)?`,
             [
                 { text: 'Batal', style: 'cancel' },
                 {
-                    text: 'Unduh',
+                    text: 'Ekspor Sekarang',
                     onPress: async () => {
                         setAlbumDownloading(true);
                         try {
-                            const downloadUrl = await ApiService.getAlbumDownloadUrl(activeAlbum.id);
-                            const safeAlbumName = activeAlbum.name.replace(/[^a-zA-Z0-9._-]/g, '_') || 'album';
-                            const targetZipUri = `${FileSystemLegacy.cacheDirectory}${Date.now()}_${safeAlbumName}.zip`;
-
-                            const res = await FileSystemLegacy.downloadAsync(downloadUrl, targetZipUri);
-
-                            if (res.status !== 200) {
-                                throw new Error(`Gagal mengunduh: status server ${res.status}`);
-                            }
-
-                            const isSharingAvailable = await Sharing.isAvailableAsync();
-                            if (isSharingAvailable) {
-                                await Sharing.shareAsync(res.uri, {
-                                    mimeType: 'application/zip',
-                                    dialogTitle: `Simpan Album ${activeAlbum.name}`,
-                                    UTI: 'public.zip-archive',
-                                });
-                            } else {
-                                Alert.alert('Unduhan Selesai', `File ZIP album tersimpan:\n${res.uri}`);
-                            }
+                            await DeviceGalleryService.saveMultipleToDeviceGallery(displayedItems, {
+                                onComplete: (res) => {
+                                    Alert.alert(
+                                        'Ekspor Selesai 🎉',
+                                        `Berhasil menyimpan ${res.successCount} berkas album "${activeAlbum.name}" ke Galeri HP Anda.`
+                                    );
+                                },
+                            });
                         } catch (err) {
-                            console.error('Album download error:', err);
-                            Alert.alert('Gagal Mengunduh Album', err?.message || 'Terjadi kesalahan.');
+                            console.error('Album export error:', err);
+                            Alert.alert('Gagal Mengekspor Album', err?.message || 'Terjadi kesalahan.');
                         } finally {
                             setAlbumDownloading(false);
                         }

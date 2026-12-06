@@ -15,6 +15,8 @@ import {
     Animated,
     Pressable,
     LayoutAnimation,
+    TextInput,
+    KeyboardAvoidingView,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { THEME } from '../constants/theme';
@@ -103,6 +105,8 @@ export default function PhotoViewerModal({
     const [chromeVisible, setChromeVisible] = useState(true);
     const [infoVisible, setInfoVisible] = useState(false);
     const [albumModalVisible, setAlbumModalVisible] = useState(false);
+    const [renameModalVisible, setRenameModalVisible] = useState(false);
+    const [renameInput, setRenameInput] = useState('');
     const [downloading, setDownloading] = useState(false);
     const [filmstripMinimized, setFilmstripMinimized] = useState(false);
 
@@ -132,6 +136,47 @@ export default function PhotoViewerModal({
     // Animated 2D vector for smooth swipe gestures (slide X to browse, slide Y to dismiss)
     const pan = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
 
+    // Smooth Pinch-to-Zoom (1x–5x) & Double-Tap Zoom (1x ↔ 2.5x) state
+    const zoomScale = useRef(new Animated.Value(1)).current;
+    const zoomPan = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
+    const zoomScaleValRef = useRef(1);
+    const zoomPanValRef = useRef({ x: 0, y: 0 });
+    const isPinchingRef = useRef(false);
+    const initialPinchDistRef = useRef(0);
+    const initialPinchScaleRef = useRef(1);
+    const panStartOffsetRef = useRef({ x: 0, y: 0 });
+    const lastTapTimeRef = useRef(0);
+    const singleTapTimerRef = useRef(null);
+
+    const resetZoom = useCallback((animated = false) => {
+        zoomScaleValRef.current = 1;
+        zoomPanValRef.current = { x: 0, y: 0 };
+        isPinchingRef.current = false;
+        if (animated) {
+            Animated.parallel([
+                Animated.spring(zoomScale, { toValue: 1, friction: 8, tension: 70, useNativeDriver: true }),
+                Animated.spring(zoomPan, { toValue: { x: 0, y: 0 }, friction: 8, tension: 70, useNativeDriver: true }),
+            ]).start();
+        } else {
+            zoomScale.setValue(1);
+            zoomPan.setValue({ x: 0, y: 0 });
+        }
+    }, [zoomScale, zoomPan]);
+
+    const toggleDoubleTapZoom = useCallback(() => {
+        if (isCurrentVideoRef.current) return;
+        if (zoomScaleValRef.current > 1.15) {
+            resetZoom(true);
+        } else {
+            zoomScaleValRef.current = 2.5;
+            zoomPanValRef.current = { x: 0, y: 0 };
+            Animated.parallel([
+                Animated.spring(zoomScale, { toValue: 2.5, friction: 8, tension: 70, useNativeDriver: true }),
+                Animated.spring(zoomPan, { toValue: { x: 0, y: 0 }, friction: 8, tension: 70, useNativeDriver: true }),
+            ]).start();
+        }
+    }, [resetZoom, zoomScale, zoomPan]);
+
     // Stable references to prevent stale closures inside PanResponder
     const currentIndexRef = useRef(currentIndex);
     const itemsRef = useRef(items);
@@ -139,7 +184,8 @@ export default function PhotoViewerModal({
 
     useEffect(() => {
         currentIndexRef.current = currentIndex;
-    }, [currentIndex]);
+        resetZoom(false);
+    }, [currentIndex, resetZoom]);
 
     useEffect(() => {
         itemsRef.current = items;
@@ -194,9 +240,17 @@ export default function PhotoViewerModal({
             onStartShouldSetPanResponder: () => false,
             onStartShouldSetPanResponderCapture: () => false,
             onMoveShouldSetPanResponder: (evt, gestureState) => {
+                const touches = evt?.nativeEvent?.touches || [];
+                // Always capture 2-finger pinch-to-zoom on photos
+                if (!isCurrentVideoRef.current && touches.length >= 2) {
+                    return true;
+                }
                 const { dx, dy } = gestureState;
+                // When zoomed in, capture 1-finger panning immediately
+                if (!isCurrentVideoRef.current && zoomScaleValRef.current > 1.05) {
+                    return Math.abs(dx) > 4 || Math.abs(dy) > 4;
+                }
                 const pageY = evt?.nativeEvent?.pageY || 0;
-                // If viewing a video and touch is near the bottom scrubber, avoid capturing horizontal swipes
                 if (isCurrentVideoRef.current && pageY > SCREEN_HEIGHT - 220) {
                     return Math.abs(dy) > 28 && Math.abs(dy) > Math.abs(dx) * 1.8;
                 }
@@ -205,9 +259,15 @@ export default function PhotoViewerModal({
                 return isHorizontal || isVertical;
             },
             onMoveShouldSetPanResponderCapture: (evt, gestureState) => {
+                const touches = evt?.nativeEvent?.touches || [];
+                if (!isCurrentVideoRef.current && touches.length >= 2) {
+                    return true;
+                }
                 const { dx, dy } = gestureState;
+                if (!isCurrentVideoRef.current && zoomScaleValRef.current > 1.05) {
+                    return Math.abs(dx) > 6 || Math.abs(dy) > 6;
+                }
                 const pageY = evt?.nativeEvent?.pageY || 0;
-                // If viewing a video and touch is near the bottom scrubber, do not capture so scrubber works
                 if (isCurrentVideoRef.current && pageY > SCREEN_HEIGHT - 220) {
                     return Math.abs(dy) > 28 && Math.abs(dy) > Math.abs(dx) * 1.8;
                 }
@@ -215,21 +275,72 @@ export default function PhotoViewerModal({
                 const isVertical = Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx) * 0.8;
                 return isHorizontal || isVertical;
             },
-            onPanResponderGrant: () => {
-                pan.setOffset({ x: 0, y: 0 });
-                pan.setValue({ x: 0, y: 0 });
+            onPanResponderGrant: (evt) => {
+                const touches = evt?.nativeEvent?.touches || [];
+                if (!isCurrentVideoRef.current && touches.length >= 2) {
+                    const [t1, t2] = touches;
+                    initialPinchDistRef.current = Math.hypot(t1.pageX - t2.pageX, t1.pageY - t2.pageY) || 1;
+                    initialPinchScaleRef.current = zoomScaleValRef.current;
+                    isPinchingRef.current = true;
+                } else {
+                    isPinchingRef.current = false;
+                    panStartOffsetRef.current = { ...zoomPanValRef.current };
+                    pan.setOffset({ x: 0, y: 0 });
+                    pan.setValue({ x: 0, y: 0 });
+                }
             },
             onPanResponderMove: (evt, gestureState) => {
+                const touches = evt?.nativeEvent?.touches || [];
+                // 1. Two-finger Pinch-to-Zoom (1x -> 5x)
+                if (!isCurrentVideoRef.current && touches.length >= 2) {
+                    const [t1, t2] = touches;
+                    const dist = Math.hypot(t1.pageX - t2.pageX, t1.pageY - t2.pageY);
+                    if (!isPinchingRef.current || initialPinchDistRef.current <= 0) {
+                        isPinchingRef.current = true;
+                        initialPinchDistRef.current = dist || 1;
+                        initialPinchScaleRef.current = zoomScaleValRef.current;
+                        return;
+                    }
+                    const nextScale = Math.max(1, Math.min(5, initialPinchScaleRef.current * (dist / initialPinchDistRef.current)));
+                    zoomScaleValRef.current = nextScale;
+                    zoomScale.setValue(nextScale);
+                    return;
+                }
+
+                // 2. Single-finger pan while zoomed in
+                if (!isCurrentVideoRef.current && zoomScaleValRef.current > 1.05) {
+                    const scale = zoomScaleValRef.current;
+                    const maxX = (SCREEN_WIDTH * (scale - 1)) / 2;
+                    const maxY = (SCREEN_HEIGHT * (scale - 1)) / 2;
+                    const nextX = Math.max(-maxX, Math.min(maxX, panStartOffsetRef.current.x + gestureState.dx));
+                    const nextY = Math.max(-maxY, Math.min(maxY, panStartOffsetRef.current.y + gestureState.dy));
+                    zoomPanValRef.current = { x: nextX, y: nextY };
+                    zoomPan.setValue({ x: nextX, y: nextY });
+                    return;
+                }
+
+                // 3. Normal 1x swipe browse / vertical dismiss
                 const { dx, dy } = gestureState;
-                // If moving predominantly vertically (swipe up or down to exit)
                 if (Math.abs(dy) > Math.abs(dx) * 0.9) {
                     pan.setValue({ x: 0, y: dy });
                 } else {
-                    // Moving predominantly horizontally (swipe left or right to browse)
                     pan.setValue({ x: dx * 0.8, y: 0 });
                 }
             },
             onPanResponderRelease: (evt, gestureState) => {
+                if (isPinchingRef.current) {
+                    isPinchingRef.current = false;
+                    if (zoomScaleValRef.current < 1.08) {
+                        resetZoom(true);
+                    }
+                    return;
+                }
+
+                if (!isCurrentVideoRef.current && zoomScaleValRef.current > 1.05) {
+                    // Stay zoomed in — do not swipe-dismiss or navigate while examining zoomed details
+                    return;
+                }
+
                 pan.flattenOffset();
                 const { dx, dy, vx, vy } = gestureState;
                 const curIdx = currentIndexRef.current;
@@ -260,7 +371,6 @@ export default function PhotoViewerModal({
 
                 if (isHorizontalSwipe) {
                     if (dx < 0 && curIdx < allItems.length - 1) {
-                        // Slide Left -> NEXT
                         Animated.timing(pan, {
                             toValue: { x: -SCREEN_WIDTH * 0.4, y: 0 },
                             duration: 100,
@@ -277,7 +387,6 @@ export default function PhotoViewerModal({
                         });
                         return;
                     } else if (dx > 0 && curIdx > 0) {
-                        // Slide Right -> PREV
                         Animated.timing(pan, {
                             toValue: { x: SCREEN_WIDTH * 0.4, y: 0 },
                             duration: 100,
@@ -304,7 +413,7 @@ export default function PhotoViewerModal({
                     useNativeDriver: true,
                 }).start();
 
-                // 4. Tap handling (finger barely moved): Toggle cinema mode
+                // 4. Tap handling (single tap = toggle chrome, double tap = 2.5x zoom)
                 if (Math.abs(dx) < 8 && Math.abs(dy) < 8) {
                     toggleChrome();
                 }
@@ -324,10 +433,11 @@ export default function PhotoViewerModal({
     const handleToggleFavorite = async () => {
         if (!activeItem) return;
         try {
-            const res = await ApiService.toggleFavorite(activeItem.id);
+            // 100% Offline-First Local Favorite + background Drive .meta sync
+            const res = await LocalVaultService.toggleFavoriteLocal(activeItem);
             if (res.success) {
                 activeItem.is_favorite = res.is_favorite;
-                onMediaUpdated && onMediaUpdated(activeItem);
+                onMediaUpdated && onMediaUpdated({ ...activeItem, is_favorite: res.is_favorite });
             }
         } catch (e) {
             Alert.alert('Error', 'Gagal mengubah status favorit');
@@ -443,57 +553,77 @@ export default function PhotoViewerModal({
 
     const handleDelete = () => {
         if (!activeItem) return;
+
+        const doDelete = async (deleteFromDrive) => {
+            try {
+                await LocalVaultService.deleteLocalMedia(activeItem, { deleteFromDrive });
+                onMediaDeleted && onMediaDeleted(activeItem.id);
+                if (items.length <= 1) {
+                    onClose();
+                } else if (currentIndex >= items.length - 1) {
+                    setCurrentIndex((prev) => Math.max(0, prev - 1));
+                }
+            } catch (e) {
+                Alert.alert('Gagal', 'Tidak dapat menghapus media');
+            }
+        };
+
         Alert.alert(
             'Hapus Media?',
-            `Apakah Anda yakin ingin menghapus "${activeItem.title}"? Berkas di Google Drive akan ikut terhapus.`,
+            `Pilih tindakan untuk "${activeItem.title}":`,
             [
                 { text: 'Batal', style: 'cancel' },
                 {
-                    text: 'Hapus',
+                    text: 'Hapus dari HP Saja (Tetap di Drive)',
+                    onPress: () => doDelete(false),
+                },
+                {
+                    text: 'Hapus Permanen (HP & Drive)',
                     style: 'destructive',
-                    onPress: async () => {
-                        try {
-                            await ApiService.deleteMedia(activeItem.id);
-                            LocalVaultService.deleteLocalMedia(activeItem.id);
-                            onMediaDeleted && onMediaDeleted(activeItem.id);
-                            if (items.length <= 1) {
-                                onClose();
-                            } else if (currentIndex >= items.length - 1) {
-                                setCurrentIndex((prev) => Math.max(0, prev - 1));
-                            }
-                        } catch (e) {
-                            Alert.alert('Gagal', 'Tidak dapat menghapus media');
-                        }
-                    },
+                    onPress: () => doDelete(true),
                 },
             ]
         );
     };
 
+    // Cross-platform Rename Prompt (works on BOTH Android & iOS!)
     const handleRenamePrompt = () => {
         if (!activeItem) return;
-        Alert.prompt(
-            'Ubah Judul Media',
-            'Masukkan nama baru untuk media ini:',
-            [
-                { text: 'Batal', style: 'cancel' },
-                {
-                    text: 'Simpan',
-                    onPress: async (newTitle) => {
-                        if (!newTitle || !newTitle.trim()) return;
-                        try {
-                            await ApiService.renameMedia(activeItem.id, newTitle.trim());
-                            activeItem.title = newTitle.trim();
-                            onMediaUpdated && onMediaUpdated(activeItem);
-                        } catch (e) {
-                            Alert.alert('Gagal', 'Tidak dapat mengganti nama media');
-                        }
-                    },
-                },
-            ],
-            'plain-text',
-            activeItem.title
-        );
+        setRenameInput(activeItem.title || '');
+        setRenameModalVisible(true);
+    };
+
+    const handleSaveRename = async () => {
+        if (!activeItem || !renameInput.trim()) return;
+        const nextTitle = renameInput.trim();
+        try {
+            const res = await LocalVaultService.renameMediaLocal(activeItem, nextTitle);
+            if (res.success) {
+                activeItem.title = nextTitle;
+                onMediaUpdated && onMediaUpdated({ ...activeItem, title: nextTitle });
+                setRenameModalVisible(false);
+            }
+        } catch (e) {
+            Alert.alert('Gagal', 'Tidak dapat mengganti nama media');
+        }
+    };
+
+    const handlePhotoTap = () => {
+        const now = Date.now();
+        if (now - lastTapTimeRef.current < 280) {
+            if (singleTapTimerRef.current) {
+                clearTimeout(singleTapTimerRef.current);
+                singleTapTimerRef.current = null;
+            }
+            lastTapTimeRef.current = 0;
+            toggleDoubleTapZoom();
+        } else {
+            lastTapTimeRef.current = now;
+            singleTapTimerRef.current = setTimeout(() => {
+                singleTapTimerRef.current = null;
+                toggleChrome();
+            }, 260);
+        }
     };
 
     const handleNavigatePrev = () => {
@@ -564,37 +694,50 @@ export default function PhotoViewerModal({
                     ) : (
                         <Pressable
                             style={styles.viewportPressable}
-                            onPress={toggleChrome}
+                            onPress={handlePhotoTap}
                         >
-                            {/* Base Layer: Instant 720px local/cloud thumbnail (0ms, eliminates black blank screen) */}
-                            {Boolean(activeLocalThumbUri) && (
+                            <Animated.View
+                                style={[
+                                    styles.viewportPressable,
+                                    {
+                                        transform: [
+                                            { translateX: zoomPan.x },
+                                            { translateY: zoomPan.y },
+                                            { scale: zoomScale },
+                                        ],
+                                    },
+                                ]}
+                            >
+                                {/* Base Layer: Instant 720px local/cloud thumbnail (0ms, eliminates black blank screen) */}
+                                {Boolean(activeLocalThumbUri) && (
+                                    <SecureImage
+                                        key={`thumb-${activeItem.id}`}
+                                        source={activeLocalThumbUri}
+                                        mediaId={null}
+                                        style={[styles.mainImage, styles.layerAbsolute]}
+                                        resizeMode="contain"
+                                        showLoader={false}
+                                        preferFullResolution={false}
+                                    />
+                                )}
+
+                                {/* Top Layer: 100% Full-resolution decrypted original image (razor-sharp up to 5x Pinch-to-Zoom!) */}
                                 <SecureImage
-                                    key={`thumb-${activeItem.id}`}
-                                    source={activeLocalThumbUri}
-                                    mediaId={null}
-                                    style={[styles.mainImage, styles.layerAbsolute]}
+                                    key={`full-${activeItem.id}`}
+                                    source={activeItem.stream_url || activeLocalThumbUri}
+                                    fallbackSource={activeLocalThumbUri}
+                                    placeholderSource={activeLocalThumbUri}
+                                    mediaId={activeItem}
+                                    style={[
+                                        styles.mainImage,
+                                        styles.layerAbsolute,
+                                        { backgroundColor: 'transparent' },
+                                    ]}
                                     resizeMode="contain"
                                     showLoader={false}
-                                    preferFullResolution={false}
+                                    preferFullResolution={true}
                                 />
-                            )}
-
-                            {/* Top Layer: 100% Full-resolution decrypted original image (fades in smoothly over thumbnail) */}
-                            <SecureImage
-                                key={`full-${activeItem.id}`}
-                                source={activeItem.stream_url || activeLocalThumbUri}
-                                fallbackSource={activeLocalThumbUri}
-                                placeholderSource={activeLocalThumbUri}
-                                mediaId={activeItem}
-                                style={[
-                                    styles.mainImage,
-                                    styles.layerAbsolute,
-                                    { backgroundColor: 'transparent' },
-                                ]}
-                                resizeMode="contain"
-                                showLoader={false}
-                                preferFullResolution={true}
-                            />
+                            </Animated.View>
                         </Pressable>
                     )}
                 </Animated.View>
@@ -734,10 +877,65 @@ export default function PhotoViewerModal({
                     onSuccess={(res) => {
                         if (activeItem && res?.targetAlbumId !== undefined) {
                             activeItem.album_id = res.targetAlbumId;
-                            onMediaUpdated && onMediaUpdated(activeItem);
+                            activeItem.album_name = res.targetAlbumName;
+                            onMediaUpdated && onMediaUpdated({ ...activeItem, album_id: res.targetAlbumId, album_name: res.targetAlbumName });
                         }
                     }}
                 />
+
+                {/* Cross-Platform Rename Modal (works on Android & iOS) */}
+                <Modal
+                    visible={renameModalVisible}
+                    transparent
+                    animationType="fade"
+                    onRequestClose={() => setRenameModalVisible(false)}
+                >
+                    <KeyboardAvoidingView
+                        style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.75)', justifyContent: 'center', paddingHorizontal: 24 }}
+                        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+                    >
+                        <View style={{ backgroundColor: '#1C1C1E', borderRadius: 20, padding: 20, borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)' }}>
+                            <Text style={{ color: '#FFFFFF', fontSize: 17, fontWeight: '700', marginBottom: 6 }}>Ubah Judul Media</Text>
+                            <Text style={{ color: '#8E8E93', fontSize: 12.5, marginBottom: 14 }}>
+                                Nama baru langsung tersimpan offline di brankas HP &amp; disinkronkan ke Google Drive.
+                            </Text>
+                            <TextInput
+                                style={{
+                                    backgroundColor: '#2C2C2E',
+                                    color: '#FFFFFF',
+                                    borderRadius: 12,
+                                    paddingHorizontal: 14,
+                                    paddingVertical: 11,
+                                    fontSize: 15,
+                                    borderWidth: 1,
+                                    borderColor: 'rgba(255,255,255,0.12)',
+                                    marginBottom: 16,
+                                }}
+                                value={renameInput}
+                                onChangeText={setRenameInput}
+                                placeholder="Masukkan judul baru..."
+                                placeholderTextColor="#636366"
+                                autoFocus
+                                returnKeyType="done"
+                                onSubmitEditing={handleSaveRename}
+                            />
+                            <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 10 }}>
+                                <TouchableOpacity
+                                    style={{ paddingHorizontal: 16, paddingVertical: 10, borderRadius: 10, backgroundColor: '#2C2C2E' }}
+                                    onPress={() => setRenameModalVisible(false)}
+                                >
+                                    <Text style={{ color: '#8E8E93', fontWeight: '600' }}>Batal</Text>
+                                </TouchableOpacity>
+                                <TouchableOpacity
+                                    style={{ paddingHorizontal: 18, paddingVertical: 10, borderRadius: 10, backgroundColor: '#0A84FF' }}
+                                    onPress={handleSaveRename}
+                                >
+                                    <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Simpan</Text>
+                                </TouchableOpacity>
+                            </View>
+                        </View>
+                    </KeyboardAvoidingView>
+                </Modal>
             </Animated.View>
         </Modal>
     );

@@ -1,12 +1,19 @@
 import React, { useState, useEffect } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { CryptoService } from './cryptoService';
 
-const SEC_KEYS = {
+const LEGACY_KEYS = {
     ENABLED: '@sec_app_lock_enabled',
     MASTER_PIN: '@sec_master_pin',
     DECOY_PIN: '@sec_decoy_pin',
     BIOMETRICS: '@sec_biometrics_enabled',
     TIMEOUT: '@sec_auto_lock_timeout',
+};
+
+const SECURE_KEYS = {
+    MASTER_PIN_HASH: 'master_pin_hash',
+    DECOY_PIN_HASH: 'decoy_pin_hash',
+    HIDDEN_VAULT_PIN_HASH: 'hidden_vault_pin_hash',
 };
 
 // In-memory runtime states (resets on app kill/lock)
@@ -33,14 +40,51 @@ function notifyListeners() {
     });
 }
 
+function triggerCacheWipeIfLocked() {
+    try {
+        const { LocalVaultService } = require('./localVaultService');
+        if (LocalVaultService && typeof LocalVaultService.wipeTransientDecryptedCache === 'function') {
+            LocalVaultService.wipeTransientDecryptedCache().catch(() => { });
+        }
+    } catch (e) { }
+}
+
 export const SecurityService = {
-    // --- Synchronous In-Memory Cache Init ---
+    /**
+     * Initialize security state and automatically migrate legacy plaintext PINs from AsyncStorage
+     * into PBKDF2-HMAC-SHA256 hashes inside Android Hardware Keystore.
+     */
     async init() {
         try {
-            const enabled = await AsyncStorage.getItem(SEC_KEYS.ENABLED);
-            const masterPin = await AsyncStorage.getItem(SEC_KEYS.MASTER_PIN);
-            const timeout = await AsyncStorage.getItem(SEC_KEYS.TIMEOUT);
-            cachedLockEnabled = enabled === 'true' && !!masterPin;
+            const enabled = await AsyncStorage.getItem(LEGACY_KEYS.ENABLED);
+            const timeout = await AsyncStorage.getItem(LEGACY_KEYS.TIMEOUT);
+
+            // Auto-migrate legacy plaintext Master PIN -> PBKDF2 hash in Hardware Keystore
+            let masterHash = await CryptoService.secureGet(SECURE_KEYS.MASTER_PIN_HASH);
+            const legacyMaster = await AsyncStorage.getItem(LEGACY_KEYS.MASTER_PIN);
+            if (!masterHash && legacyMaster) {
+                masterHash = await CryptoService.hashPin(legacyMaster);
+                await CryptoService.secureSet(SECURE_KEYS.MASTER_PIN_HASH, masterHash);
+                await AsyncStorage.removeItem(LEGACY_KEYS.MASTER_PIN).catch(() => { });
+            } else if (masterHash && legacyMaster) {
+                await AsyncStorage.removeItem(LEGACY_KEYS.MASTER_PIN).catch(() => { });
+            }
+
+            // Auto-migrate legacy plaintext Decoy PIN -> PBKDF2 hash in Hardware Keystore
+            let decoyHash = await CryptoService.secureGet(SECURE_KEYS.DECOY_PIN_HASH);
+            const legacyDecoy = await AsyncStorage.getItem(LEGACY_KEYS.DECOY_PIN);
+            if (!decoyHash && legacyDecoy) {
+                decoyHash = await CryptoService.hashPin(legacyDecoy);
+                await CryptoService.secureSet(SECURE_KEYS.DECOY_PIN_HASH, decoyHash);
+                await AsyncStorage.removeItem(LEGACY_KEYS.DECOY_PIN).catch(() => { });
+            } else if (decoyHash && legacyDecoy) {
+                await AsyncStorage.removeItem(LEGACY_KEYS.DECOY_PIN).catch(() => { });
+            }
+
+            // Ensure vault master key is also persisted into Hardware Keystore for native WorkManager
+            await CryptoService.getVaultKey();
+
+            cachedLockEnabled = enabled === 'true' && Boolean(masterHash);
             cachedTimeout = timeout || 'immediately';
         } catch (e) {
             cachedLockEnabled = false;
@@ -59,9 +103,9 @@ export const SecurityService = {
     // --- Configuration State ---
     async isLockEnabled() {
         try {
-            const enabled = await AsyncStorage.getItem(SEC_KEYS.ENABLED);
-            const masterPin = await AsyncStorage.getItem(SEC_KEYS.MASTER_PIN);
-            const res = enabled === 'true' && !!masterPin;
+            const enabled = await AsyncStorage.getItem(LEGACY_KEYS.ENABLED);
+            const masterHash = await CryptoService.secureGet(SECURE_KEYS.MASTER_PIN_HASH);
+            const res = enabled === 'true' && Boolean(masterHash);
             cachedLockEnabled = res;
             return res;
         } catch (e) {
@@ -72,16 +116,17 @@ export const SecurityService = {
     async setLockEnabled(boolVal) {
         try {
             cachedLockEnabled = !!boolVal;
-            await AsyncStorage.setItem(SEC_KEYS.ENABLED, boolVal ? 'true' : 'false');
-        } catch (e) {}
+            await AsyncStorage.setItem(LEGACY_KEYS.ENABLED, boolVal ? 'true' : 'false');
+        } catch (e) { }
     },
 
-    // --- Remote Reset from Web Dashboard ---
     async resetPinToDefaults() {
         try {
-            await AsyncStorage.removeItem(SEC_KEYS.MASTER_PIN);
-            await AsyncStorage.removeItem(SEC_KEYS.DECOY_PIN);
-            await AsyncStorage.setItem(SEC_KEYS.ENABLED, 'false');
+            await CryptoService.secureRemove(SECURE_KEYS.MASTER_PIN_HASH);
+            await CryptoService.secureRemove(SECURE_KEYS.DECOY_PIN_HASH);
+            await AsyncStorage.removeItem(LEGACY_KEYS.MASTER_PIN).catch(() => { });
+            await AsyncStorage.removeItem(LEGACY_KEYS.DECOY_PIN).catch(() => { });
+            await AsyncStorage.setItem(LEGACY_KEYS.ENABLED, 'false');
             cachedLockEnabled = false;
             runtimeIsLocked = false;
             runtimeDecoyMode = false;
@@ -93,33 +138,10 @@ export const SecurityService = {
         }
     },
 
-    // --- Remote PIN Setup from Web Dashboard ---
-    async applyRemotePins(masterPin, decoyPin = null) {
-        try {
-            if (masterPin) {
-                await AsyncStorage.setItem(SEC_KEYS.MASTER_PIN, String(masterPin));
-            }
-            if (decoyPin) {
-                await AsyncStorage.setItem(SEC_KEYS.DECOY_PIN, String(decoyPin));
-            } else {
-                await AsyncStorage.removeItem(SEC_KEYS.DECOY_PIN);
-            }
-            await AsyncStorage.setItem(SEC_KEYS.ENABLED, 'true');
-            cachedLockEnabled = true;
-            runtimeIsLocked = false;
-            runtimeDecoyMode = false;
-            notifyListeners();
-            return true;
-        } catch (e) {
-            console.warn('Failed to apply remote pins:', e);
-            return false;
-        }
-    },
-
     async hasMasterPin() {
         try {
-            const pin = await AsyncStorage.getItem(SEC_KEYS.MASTER_PIN);
-            return !!pin;
+            const hash = await CryptoService.secureGet(SECURE_KEYS.MASTER_PIN_HASH);
+            return Boolean(hash);
         } catch (e) {
             return false;
         }
@@ -127,16 +149,19 @@ export const SecurityService = {
 
     async setMasterPin(pin) {
         try {
-            await AsyncStorage.setItem(SEC_KEYS.MASTER_PIN, String(pin));
+            const hash = await CryptoService.hashPin(String(pin));
+            await CryptoService.secureSet(SECURE_KEYS.MASTER_PIN_HASH, hash);
+            await AsyncStorage.removeItem(LEGACY_KEYS.MASTER_PIN).catch(() => { });
             cachedLockEnabled = true;
             await this.setLockEnabled(true);
-        } catch (e) {}
+        } catch (e) { }
     },
 
     async isSameAsMasterPin(candidatePin) {
         try {
-            const masterPin = await AsyncStorage.getItem(SEC_KEYS.MASTER_PIN);
-            return masterPin === String(candidatePin);
+            const masterHash = await CryptoService.secureGet(SECURE_KEYS.MASTER_PIN_HASH);
+            if (!masterHash) return false;
+            return await CryptoService.verifyPinHash(String(candidatePin), masterHash);
         } catch (e) {
             return false;
         }
@@ -144,8 +169,8 @@ export const SecurityService = {
 
     async hasDecoyPin() {
         try {
-            const pin = await AsyncStorage.getItem(SEC_KEYS.DECOY_PIN);
-            return !!pin;
+            const hash = await CryptoService.secureGet(SECURE_KEYS.DECOY_PIN_HASH);
+            return Boolean(hash);
         } catch (e) {
             return false;
         }
@@ -154,16 +179,54 @@ export const SecurityService = {
     async setDecoyPin(pin) {
         try {
             if (!pin) {
-                await AsyncStorage.removeItem(SEC_KEYS.DECOY_PIN);
+                await CryptoService.secureRemove(SECURE_KEYS.DECOY_PIN_HASH);
             } else {
-                await AsyncStorage.setItem(SEC_KEYS.DECOY_PIN, String(pin));
+                const hash = await CryptoService.hashPin(String(pin));
+                await CryptoService.secureSet(SECURE_KEYS.DECOY_PIN_HASH, hash);
             }
-        } catch (e) {}
+            await AsyncStorage.removeItem(LEGACY_KEYS.DECOY_PIN).catch(() => { });
+        } catch (e) { }
+    },
+
+    // --- Offline Hidden Sub-Vault (Brankas Terkunci) PIN Management ---
+    async hasHiddenVaultPin() {
+        try {
+            const hash = await CryptoService.secureGet(SECURE_KEYS.HIDDEN_VAULT_PIN_HASH);
+            return Boolean(hash);
+        } catch (e) {
+            return false;
+        }
+    },
+
+    async setHiddenVaultPin(pin) {
+        if (!pin) return false;
+        try {
+            const hash = await CryptoService.hashPin(String(pin));
+            await CryptoService.secureSet(SECURE_KEYS.HIDDEN_VAULT_PIN_HASH, hash);
+            return true;
+        } catch (e) {
+            return false;
+        }
+    },
+
+    async verifyHiddenVaultPin(inputPin) {
+        try {
+            const hash = await CryptoService.secureGet(SECURE_KEYS.HIDDEN_VAULT_PIN_HASH);
+            if (!hash) {
+                // Fallback: if no dedicated sub-vault PIN yet, allow master PIN if set
+                const masterHash = await CryptoService.secureGet(SECURE_KEYS.MASTER_PIN_HASH);
+                if (!masterHash) return false;
+                return await CryptoService.verifyPinHash(String(inputPin), masterHash);
+            }
+            return await CryptoService.verifyPinHash(String(inputPin), hash);
+        } catch (e) {
+            return false;
+        }
     },
 
     async getAutoLockTimeout() {
         try {
-            const val = await AsyncStorage.getItem(SEC_KEYS.TIMEOUT);
+            const val = await AsyncStorage.getItem(LEGACY_KEYS.TIMEOUT);
             cachedTimeout = val || 'immediately';
             return cachedTimeout;
         } catch (e) {
@@ -174,24 +237,24 @@ export const SecurityService = {
     async setAutoLockTimeout(timeoutVal) {
         try {
             cachedTimeout = timeoutVal;
-            await AsyncStorage.setItem(SEC_KEYS.TIMEOUT, timeoutVal);
-        } catch (e) {}
+            await AsyncStorage.setItem(LEGACY_KEYS.TIMEOUT, timeoutVal);
+        } catch (e) { }
     },
 
-    // --- PIN Verification ---
+    // --- PIN Verification (PBKDF2 Constant-Time) ---
     async verifyPin(inputPin) {
         try {
-            const masterPin = await AsyncStorage.getItem(SEC_KEYS.MASTER_PIN);
-            const decoyPin = await AsyncStorage.getItem(SEC_KEYS.DECOY_PIN);
+            const masterHash = await CryptoService.secureGet(SECURE_KEYS.MASTER_PIN_HASH);
+            const decoyHash = await CryptoService.secureGet(SECURE_KEYS.DECOY_PIN_HASH);
 
-            if (inputPin === masterPin) {
+            if (masterHash && (await CryptoService.verifyPinHash(String(inputPin), masterHash))) {
                 runtimeDecoyMode = false;
                 runtimeIsLocked = false;
                 notifyListeners();
                 return { success: true, type: 'master' };
             }
 
-            if (decoyPin && inputPin === decoyPin) {
+            if (decoyHash && (await CryptoService.verifyPinHash(String(inputPin), decoyHash))) {
                 runtimeDecoyMode = true; // Activate harmless decoy vault!
                 runtimeIsLocked = false;
                 notifyListeners();
@@ -221,8 +284,9 @@ export const SecurityService = {
     setAppLocked(boolVal) {
         runtimeIsLocked = !!boolVal;
         if (boolVal) {
-            // Reset decoy mode on lock
             runtimeDecoyMode = false;
+            // ZERO-LEAK INVARIANT: Wipe all transient decrypted photos/videos whenever app locks!
+            triggerCacheWipeIfLocked();
         }
         notifyListeners();
     },

@@ -796,7 +796,8 @@ export const SyncService = {
                         await LocalVaultService.markBackedUp(
                             entry.mediaId,
                             directRes.driveFileId,
-                            directRes.thumbDriveId || null
+                            directRes.thumbDriveId || null,
+                            directRes.metaDriveId || null
                         );
                         backedUpCount++;
                         consecutiveNetworkErrors = 0;
@@ -1047,11 +1048,13 @@ export const SyncService = {
                         toDownload.push({
                             driveFileId: String(mediaDriveId),
                             thumbDriveId: meta.thumb_drive_id || (thumbByBase.get(base) && thumbByBase.get(base).id) || null,
+                            thumbIsEncrypted: Boolean(meta.thumb_is_encrypted || (thumbByBase.get(base) && String(thumbByBase.get(base).name || '').endsWith('.enc'))),
+                            metaDriveId: String(mf.id),
                             originalFilename: meta.original_filename || `${base}.${meta.type === 'video' ? 'mp4' : 'jpg'}`,
                             mimeType: meta.mime_type || (meta.type === 'video' ? 'video/mp4' : 'image/jpeg'),
                             albumName: meta.album_name || mf.folderName || null,
                             isEncrypted: Boolean(meta.is_encrypted || pairedEnc),
-                            manifest: meta,
+                            manifest: { ...meta, meta_drive_id: String(mf.id) },
                         });
                     }
                 } catch (mErr) {
@@ -1124,8 +1127,20 @@ export const SyncService = {
 
                     if (item.thumbDriveId) {
                         try {
-                            tempThumbUri = `${FileSystemLegacy.cacheDirectory}pull_thumb_${item.driveFileId}.jpg`;
-                            await GoogleDriveDirectService.downloadFileDirectly(item.thumbDriveId, tempThumbUri);
+                            const rawThumbTmp = `${FileSystemLegacy.cacheDirectory}pull_thumb_raw_${item.driveFileId}`;
+                            await GoogleDriveDirectService.downloadFileDirectly(item.thumbDriveId, rawThumbTmp);
+                            if (item.thumbIsEncrypted && CryptoService.isNativeCryptoAvailable()) {
+                                const decThumbTmp = `${FileSystemLegacy.cacheDirectory}pull_thumb_${item.driveFileId}.jpg`;
+                                try {
+                                    await CryptoService.decryptFile(rawThumbTmp, decThumbTmp);
+                                    tempThumbUri = decThumbTmp;
+                                    FileSystemLegacy.deleteAsync(rawThumbTmp, { idempotent: true }).catch(() => {});
+                                } catch (decErr) {
+                                    tempThumbUri = rawThumbTmp;
+                                }
+                            } else {
+                                tempThumbUri = rawThumbTmp;
+                            }
                         } catch (tErr) {
                             tempThumbUri = null;
                         }
@@ -1138,6 +1153,8 @@ export const SyncService = {
                         item.mimeType,
                         {
                             driveFileId: item.driveFileId,
+                            thumbDriveId: item.thumbDriveId || null,
+                            metaDriveId: item.metaDriveId || null,
                             alreadyEncrypted: item.isEncrypted,
                             albumName: item.albumName,
                             localThumbUri: tempThumbUri,

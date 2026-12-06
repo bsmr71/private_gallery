@@ -1,29 +1,23 @@
 import * as BackgroundFetch from 'expo-background-fetch';
 import * as TaskManager from 'expo-task-manager';
-import { Platform } from 'react-native';
 import { isRunningInExpoGo } from 'expo';
 import { StorageService } from './storage';
 import { SyncService } from './syncService';
+import { NativeSyncService } from './nativeSyncService';
+import { CryptoService } from './cryptoService';
 
 export const BACKGROUND_VAULT_SYNC_TASK = 'BACKGROUND_VAULT_SYNC_TASK';
 
-// Define task in global scope so OS can wake it up even when app is closed / terminated
+// Secondary JS background fetch task (works alongside primary Native Kotlin AndroidX WorkManager!)
 TaskManager.defineTask(BACKGROUND_VAULT_SYNC_TASK, async () => {
     const now = new Date().toISOString();
     console.log(`[BackgroundSyncService] Background fetch task executed at ${now}`);
 
     try {
-        const token = await StorageService.getToken();
-        if (!token) {
-            console.log('[BackgroundSyncService] Skipping: User not authenticated');
-            return BackgroundFetch.BackgroundFetchResult.NoData;
-        }
-
         const autoSyncEnabled = await StorageService.getAutoSyncEnabled();
         const backgroundSyncEnabled = await StorageService.getBackgroundSyncEnabled();
 
         if (!autoSyncEnabled || !backgroundSyncEnabled) {
-            console.log('[BackgroundSyncService] Skipping: AutoSync or BackgroundSync disabled');
             return BackgroundFetch.BackgroundFetchResult.NoData;
         }
 
@@ -32,11 +26,9 @@ TaskManager.defineTask(BACKGROUND_VAULT_SYNC_TASK, async () => {
         const pendingBackups = await LocalVaultService.getPendingBackupEntries({ includeBackoff: true });
 
         if (!folderUri && (!pendingBackups || pendingBackups.length === 0)) {
-            console.log('[BackgroundSyncService] Skipping: No vault folder configured and no pending local backups');
             return BackgroundFetch.BackgroundFetchResult.NoData;
         }
 
-        // Trigger decoupled local encryption + resilient Drive backup
         const result = await SyncService.triggerAutoSyncIfPending();
 
         if (result && ((result.successCount || 0) > 0 || (result.backedUpCount || 0) > 0 || (result.pulledCount || 0) > 0)) {
@@ -53,30 +45,51 @@ TaskManager.defineTask(BACKGROUND_VAULT_SYNC_TASK, async () => {
 
 export const BackgroundSyncService = {
     /**
-     * Register background task with Android JobScheduler / iOS Background Processing.
+     * Mirror current SAF folder, auto-delete, Wi-Fi-only, and vault key into hardware Keystore
+     * so native Kotlin WorkManager always has fresh config even when app is closed.
+     */
+    async syncNativeConfig() {
+        try {
+            const folderUri = await StorageService.getVaultDirectoryUri();
+            const autoDelete = await StorageService.getAutoDeleteLocal();
+            const wifiOnly = await StorageService.getWifiOnlyBackup();
+            const bgEnabled = await StorageService.getBackgroundSyncEnabled();
+
+            if (folderUri) await CryptoService.secureSet('vault_folder_uri', folderUri);
+            await CryptoService.secureSet('auto_delete_local', autoDelete ? 'true' : 'false');
+            await CryptoService.secureSet('wifi_only_backup', wifiOnly ? 'true' : 'false');
+            await CryptoService.secureSet('background_sync_enabled', bgEnabled ? 'true' : 'false');
+            await CryptoService.getVaultKey();
+            return { wifiOnly, bgEnabled };
+        } catch (e) {
+            return { wifiOnly: false, bgEnabled: true };
+        }
+    },
+
+    /**
+     * Register BOTH primary Native Kotlin WorkManager (reactive MediaStore + periodic + boot-safe)
+     * and secondary Expo BackgroundFetch fallback.
      */
     async register() {
         try {
-            // Expo Go does not include native Background Fetch module; only available in Development Build / Standalone APK
-            if (typeof isRunningInExpoGo === 'function' && isRunningInExpoGo()) {
-                console.log('[BackgroundSyncService] Background fetch is not available in Expo Go (available in Development Build / APK). Skipping registration.');
-                return false;
-            }
+            const { wifiOnly } = await this.syncNativeConfig();
 
-            const isRegistered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_VAULT_SYNC_TASK);
-            if (isRegistered) {
-                console.log('[BackgroundSyncService] Background task already registered.');
+            // 1. Primary Engine: Native AndroidX WorkManager + MediaStore ContentUri Trigger
+            await NativeSyncService.scheduleNativeBackgroundSync(wifiOnly);
+
+            // 2. Secondary Fallback: Expo BackgroundFetch
+            if (typeof isRunningInExpoGo === 'function' && isRunningInExpoGo()) {
                 return true;
             }
 
-            console.log('[BackgroundSyncService] Registering background task...');
-            await BackgroundFetch.registerTaskAsync(BACKGROUND_VAULT_SYNC_TASK, {
-                minimumInterval: 15 * 60, // 15 minutes minimum interval for battery efficiency
-                stopOnTerminate: false,   // CRITICAL: keep scheduled after app is swiped closed / terminated
-                startOnBoot: true,        // CRITICAL: re-register automatically after device reboot
-            });
-
-            console.log('[BackgroundSyncService] Background task registered successfully.');
+            const isRegistered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_VAULT_SYNC_TASK);
+            if (!isRegistered) {
+                await BackgroundFetch.registerTaskAsync(BACKGROUND_VAULT_SYNC_TASK, {
+                    minimumInterval: 15 * 60,
+                    stopOnTerminate: false,
+                    startOnBoot: true,
+                });
+            }
             return true;
         } catch (e) {
             console.warn('[BackgroundSyncService] Failed to register background task:', e);
@@ -85,18 +98,27 @@ export const BackgroundSyncService = {
     },
 
     /**
-     * Unregister background task.
+     * Trigger immediate native WorkManager background sync (safe to call when app enters background!).
      */
+    async triggerImmediate() {
+        try {
+            const { wifiOnly, bgEnabled } = await this.syncNativeConfig();
+            if (!bgEnabled) return false;
+            return await NativeSyncService.triggerImmediateBackgroundSync(wifiOnly);
+        } catch (e) {
+            return false;
+        }
+    },
+
     async unregister() {
         try {
+            await NativeSyncService.cancelNativeBackgroundSync();
             if (typeof isRunningInExpoGo === 'function' && isRunningInExpoGo()) {
                 return true;
             }
-
             const isRegistered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_VAULT_SYNC_TASK);
             if (isRegistered) {
                 await BackgroundFetch.unregisterTaskAsync(BACKGROUND_VAULT_SYNC_TASK);
-                console.log('[BackgroundSyncService] Background task unregistered.');
             }
             return true;
         } catch (e) {
@@ -105,9 +127,6 @@ export const BackgroundSyncService = {
         }
     },
 
-    /**
-     * Check current registration status.
-     */
     async isRegistered() {
         try {
             return await TaskManager.isTaskRegisteredAsync(BACKGROUND_VAULT_SYNC_TASK);
@@ -116,9 +135,6 @@ export const BackgroundSyncService = {
         }
     },
 
-    /**
-     * Initialize background sync if enabled.
-     */
     async init() {
         const bgEnabled = await StorageService.getBackgroundSyncEnabled();
         if (bgEnabled) {
