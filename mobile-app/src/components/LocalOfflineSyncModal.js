@@ -112,16 +112,21 @@ export default function LocalOfflineSyncModal({
                                 onSyncFinished && onSyncFinished(res);
 
                                 if (res.cancelled) {
-                                    Alert.alert('Unduhan Dibatalkan', 'Proses unduh ke cache aplikasi telah dihentikan.');
-                                } else if (res.successCount === 0 && res.skippedCount > 0) {
+                                    Alert.alert('Unduhan Dibatalkan', `Proses dihentikan. ${res.successCount || 0} berkas baru sempat tersimpan.`);
+                                } else if (res.successCount === 0 && (res.failedCount || 0) === 0 && res.skippedCount > 0) {
                                     Alert.alert(
                                         'Semua Berkas Sudah Lengkap! ⚡',
                                         `Seluruh ${res.skippedCount} foto & video sudah tersimpan di memori cache aplikasi Anda sebelumnya.\n\nTidak ada berkas baru yang perlu diunduh. Galeri di aplikasi ini sudah 100% offline dan siap dibuka instan 0 detik tanpa loading!`
                                     );
+                                } else if (res.successCount === 0 && (res.failedCount || 0) > 0) {
+                                    Alert.alert(
+                                        'Unduhan Belum Berhasil',
+                                        `${res.failedCount} berkas gagal diunduh dari Google Drive (${res.skippedCount || 0} sudah ada di HP). Pastikan koneksi internet stabil lalu coba lagi.`
+                                    );
                                 } else {
                                     Alert.alert(
                                         'Unduhan Selesai ⚡',
-                                        `Berhasil mengunduh ${res.successCount} berkas baru ke cache aplikasi${res.skippedCount > 0 ? ` (${res.skippedCount} berkas sudah lengkap sebelumnya)` : ''}.\n\nGaleri di aplikasi ini kini dapat dibuka seketika tanpa loading dan 100% offline!`
+                                        `Berhasil mengunduh ${res.successCount} berkas baru ke cache aplikasi${res.skippedCount > 0 ? ` (${res.skippedCount} sudah ada sebelumnya)` : ''}${res.failedCount > 0 ? ` • ${res.failedCount} gagal (bisa diulang)` : ''}.\n\nGaleri di aplikasi ini kini dapat dibuka seketika tanpa loading dan 100% offline!`
                                     );
                                 }
                             },

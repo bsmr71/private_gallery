@@ -2204,127 +2204,132 @@ export const LocalVaultService = {
                 throw new Error('Akun Google Drive belum terhubung di HP. Silakan hubungkan Google Drive terlebih dahulu.');
             }
 
-            // Branch A: If caller selected specific items (multi-select "Cache App"), download ONLY those items!
-            if (Array.isArray(items) && items.length > 0) {
-                const targetItems = items;
-                const total = targetItems.length;
-                let completed = 0;
-                let skipped = 0;
-                let failed = 0;
-
-                const pending = targetItems.filter((it) => {
-                    if (this.hasLocalMedia(it)) {
-                        skipped++;
-                        completed++;
-                        return false;
-                    }
-                    return true;
-                });
-
+            // Resolve target items: either caller-selected items (multi-select "Cache App"),
+            // or full gallery / specific album from offline catalog + direct Google Drive refresh.
+            let targetItems = Array.isArray(items) && items.length > 0 ? items : null;
+            if (!targetItems) {
                 this._downloadProgress = {
-                    current: completed,
-                    total,
-                    percentage: Math.round((completed / Math.max(1, total)) * 100),
-                    activeFilename: pending.length > 0 ? 'Mengunduh berkas terpilih...' : 'Semua sudah tersimpan',
+                    current: 0,
+                    total: 1,
+                    percentage: 2,
+                    activeFilename: 'Memeriksa daftar berkas di HP & Google Drive...',
                 };
                 onProgress && onProgress(this._downloadProgress);
 
-                if (pending.length === 0) {
-                    this._isDownloadingAll = false;
-                    onComplete && onComplete({ successCount: 0, total, skippedCount: skipped, failedCount: 0, cancelled: false });
-                    return;
-                }
-
-                const CONCURRENCY = 3;
-                let index = 0;
-                const downloadWorker = async () => {
-                    while (!this._downloadCancelled && index < pending.length) {
-                        const it = pending[index++];
-                        if (!it) break;
-                        const filename = it.original_filename || it.title || `media_${it.id}`;
-                        try {
-                            const ok = await this._downloadItemToLocalVault(it);
-                            if (!ok) failed++;
-                        } catch (itemErr) {
-                            failed++;
-                        } finally {
-                            completed++;
-                            this._downloadProgress = {
-                                current: completed,
-                                total,
-                                percentage: Math.round((completed / Math.max(1, total)) * 100),
-                                activeFilename: filename,
-                            };
-                            onProgress && onProgress(this._downloadProgress);
+                targetItems = await this.getOfflineMediaCatalog({ albumId });
+                if (!targetItems || targetItems.length === 0) {
+                    const freshCatalog = await GoogleDriveDirectService.listMediaCatalogFromDrive();
+                    if (freshCatalog && freshCatalog.length > 0) {
+                        await this.saveOfflineCatalog(freshCatalog);
+                        targetItems = await this.getOfflineMediaCatalog({ albumId });
+                        if (!targetItems || targetItems.length === 0) {
+                            targetItems = freshCatalog;
                         }
                     }
-                };
+                }
+            }
 
-                await Promise.all(Array.from({ length: Math.min(CONCURRENCY, pending.length) }, () => downloadWorker()));
-                await this._persistIndex();
+            if (!targetItems || targetItems.length === 0) {
+                this._isDownloadingAll = false;
+                onComplete && onComplete({ successCount: 0, total: 0, skippedCount: 0, failedCount: 0, cancelled: false });
+                return;
+            }
 
+            const total = targetItems.length;
+            let completed = 0;
+            let skipped = 0;
+            let failed = 0;
+
+            const pending = targetItems.filter((it) => {
+                if (this.hasLocalMedia(it)) {
+                    skipped++;
+                    completed++;
+                    return false;
+                }
+                return true;
+            });
+
+            this._downloadProgress = {
+                current: completed,
+                total,
+                percentage: Math.round((completed / Math.max(1, total)) * 100),
+                activeFilename: pending.length > 0
+                    ? `Mengunduh ${pending.length} berkas tersisa dari Google Drive...`
+                    : 'Semua berkas sudah tersimpan di HP',
+            };
+            onProgress && onProgress(this._downloadProgress);
+
+            if (pending.length === 0) {
                 this._isDownloadingAll = false;
                 onComplete && onComplete({
-                    successCount: completed - skipped - failed,
+                    successCount: 0,
                     total,
                     skippedCount: skipped,
-                    failedCount: failed,
-                    cancelled: this._downloadCancelled,
+                    failedCount: 0,
+                    cancelled: false,
                 });
                 return;
             }
 
-            // Branch B: Full / Album Direct-to-Google-Drive download
-            this._downloadProgress = {
-                current: 0,
-                total: 1,
-                percentage: 10,
-                activeFilename: 'Memindai seluruh folder & subfolder Google Drive...',
-            };
-            onProgress && onProgress(this._downloadProgress);
-
-            const { SyncService } = require('./syncService');
-            const unsub = SyncService.subscribe((st) => {
-                if (st.isSyncing && st.total > 0) {
-                    this._downloadProgress = {
-                        current: st.current || 0,
-                        total: st.total || 0,
-                        percentage: st.percentage || 0,
-                        activeFilename: st.currentFilename || 'Mengunduh dari Google Drive...',
-                    };
-                    onProgress && onProgress(this._downloadProgress);
+            const CONCURRENCY = 3;
+            let index = 0;
+            let downloadedSincePersist = 0;
+            const downloadWorker = async () => {
+                while (!this._downloadCancelled && index < pending.length) {
+                    const it = pending[index++];
+                    if (!it) break;
+                    const filename = it.original_filename || it.title || `media_${it.id}`;
+                    try {
+                        const ok = await this._downloadItemToLocalVault(it);
+                        if (!ok) {
+                            failed++;
+                        } else {
+                            downloadedSincePersist++;
+                            if (downloadedSincePersist >= 20) {
+                                downloadedSincePersist = 0;
+                                this._persistIndex().catch(() => { });
+                            }
+                        }
+                    } catch (itemErr) {
+                        failed++;
+                    } finally {
+                        completed++;
+                        this._downloadProgress = {
+                            current: completed,
+                            total,
+                            percentage: Math.round((completed / Math.max(1, total)) * 100),
+                            activeFilename: filename,
+                        };
+                        onProgress && onProgress(this._downloadProgress);
+                    }
                 }
-            });
+            };
 
-            let directPulledCount = 0;
-            try {
-                const pullRes = await SyncService.pullMissingFromDrive({ silent: false });
-                directPulledCount = pullRes?.pulledCount || 0;
-            } finally {
-                unsub && unsub();
-            }
+            await Promise.all(Array.from({ length: Math.min(CONCURRENCY, pending.length) }, () => downloadWorker()));
+            await this._persistIndex();
+
+            const successCount = Math.max(0, completed - skipped - failed);
 
             // Clear stale expo-image cache so newly downloaded real local thumbnails render immediately
             try {
                 const { Image: ExpoImage } = require('expo-image');
                 if (ExpoImage?.clearMemoryCache) await ExpoImage.clearMemoryCache();
-                if (directPulledCount > 0 && ExpoImage?.clearDiskCache) await ExpoImage.clearDiskCache();
+                if (successCount > 0 && ExpoImage?.clearDiskCache) await ExpoImage.clearDiskCache();
             } catch (cacheErr) { }
 
-            const totalLocal = (await this.getOfflineMediaCatalog({ albumId })).length;
             this._isDownloadingAll = false;
             this._downloadProgress = {
-                current: totalLocal,
-                total: totalLocal,
-                percentage: 100,
-                activeFilename: 'Selesai',
+                current: completed,
+                total,
+                percentage: this._downloadCancelled ? Math.round((completed / Math.max(1, total)) * 100) : 100,
+                activeFilename: this._downloadCancelled ? 'Dibatalkan' : 'Selesai',
             };
             onProgress && onProgress(this._downloadProgress);
             onComplete && onComplete({
-                successCount: directPulledCount,
-                total: totalLocal,
-                skippedCount: Math.max(0, totalLocal - directPulledCount),
-                failedCount: 0,
+                successCount,
+                total,
+                skippedCount: skipped,
+                failedCount: failed,
                 cancelled: this._downloadCancelled,
             });
             return;
