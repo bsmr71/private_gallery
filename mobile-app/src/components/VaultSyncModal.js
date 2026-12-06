@@ -15,6 +15,7 @@ import {
     Animated,
     PanResponder,
     TouchableWithoutFeedback,
+    Platform,
 } from 'react-native';
 import SFSymbol from './SFSymbol';
 import { SyncService } from '../services/syncService';
@@ -29,7 +30,9 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
     const insets = useSafeAreaInsets();
     const [loadingFolder, setLoadingFolder] = useState(false);
     const [syncing, setSyncing] = useState(false);
+    const [syncDetail, setSyncDetail] = useState(SyncService.getCurrentProgress());
     const [progress, setProgress] = useState({ current: 0, total: 0, percentage: 0 });
+    const [pendingBackupCount, setPendingBackupCount] = useState(0);
 
     const [folderName, setFolderName] = useState('Belum Ditentukan');
     const [hasFolderUri, setHasFolderUri] = useState(false);
@@ -49,6 +52,7 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                 const syncOnOpen = await StorageService.getAutoSyncEnabled();
                 const keepLocal = await StorageService.getKeepLocalVault();
                 const storageInfo = await LocalVaultService.getVaultStorageUsage();
+                const pendingBackups = await LocalVaultService.getPendingBackupEntries({ includeBackoff: true });
 
                 setFolderName(name);
                 setHasFolderUri(!!uri);
@@ -56,6 +60,7 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                 setAutoSync(syncOnOpen);
                 setKeepLocalVault(keepLocal);
                 setVaultStorageInfo(storageInfo);
+                setPendingBackupCount(pendingBackups.length);
 
                 if (uri) {
                     if (forceRescan) {
@@ -74,7 +79,9 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
 
         useEffect(() => {
             const unsubscribe = SyncService.subscribe((state) => {
+                setSyncDetail(state);
                 setSyncing(state.isSyncing);
+                setPendingBackupCount(LocalVaultService.getPendingBackupCount());
                 setProgress({
                     current: state.current,
                     total: state.total,
@@ -82,7 +89,13 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                     currentFilename: state.currentFilename,
                 });
             });
-            return unsubscribe;
+            const unsubVault = LocalVaultService.subscribe(() => {
+                setPendingBackupCount(LocalVaultService.getPendingBackupCount());
+            });
+            return () => {
+                unsubscribe && unsubscribe();
+                unsubVault && unsubVault();
+            };
         }, []);
 
         useEffect(() => {
@@ -163,8 +176,29 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
             setPendingAssets((prev) => prev.filter((_, i) => i !== index));
         };
 
+        const handleEncryptLocalOnly = async () => {
+            if (SyncService.isLocalEncryptActive() || pendingAssets.length === 0) return;
+            try {
+                const res = await SyncService.ingestLocalFolderToVault(pendingAssets, {
+                    triggerBackupAfter: true,
+                });
+                if (res.successCount > 0) {
+                    const lines = [`🔒 ${res.successCount} berkas langsung dienkripsi 100% asli ke brankas lokal HP.`];
+                    if (res.deletedCount > 0) {
+                        lines.push(`🧹 ${res.deletedCount} file mentah dibersihkan dari folder publik.`);
+                    }
+                    lines.push('☁️ Backup ke Google Drive otomatis berjalan terpisah di latar belakang saat online.');
+                    Alert.alert('Enkripsi Lokal Selesai', lines.join('\n'), [{ text: 'OK' }]);
+                }
+                loadAndScan();
+                onSyncCompleted && onSyncCompleted();
+            } catch (err) {
+                Alert.alert('Error', err?.message || 'Gagal mengenkripsi folder lokal');
+            }
+        };
+
         const handleStartSync = async () => {
-            if (SyncService.isSyncActive()) return;
+            if (SyncService.isLocalEncryptActive() && SyncService.isCloudBackupActive()) return;
 
             try {
                 const res = await SyncService.syncAssets(pendingAssets);
@@ -186,10 +220,12 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                 } else {
                     const lines = [];
                     if (res.successCount > 0) {
-                        lines.push(`🔒 ${res.successCount} berkas dienkripsi & diamankan ke brankas lokal Lumina.`);
+                        lines.push(`🔒 ${res.successCount} berkas dienkripsi (100% kualitas asli) ke brankas lokal HP.`);
                     }
                     if ((res.backedUpCount || 0) > 0) {
-                        lines.push(`☁️ ${res.backedUpCount} berkas berhasil di-backup ke Google Drive (file lokal tetap tersimpan).`);
+                        lines.push(`☁️ ${res.backedUpCount} berkas berhasil di-backup ke Google Drive (file lokal tetap utuh).`);
+                    } else if (res.offline && (res.successCount > 0 || LocalVaultService.getPendingBackupCount() > 0)) {
+                        lines.push(`⏳ Mode Offline: ${LocalVaultService.getPendingBackupCount()} berkas aman terenkripsi di HP & otomatis di-backup saat internet aktif.`);
                     }
                     if ((res.pulledCount || 0) > 0) {
                         lines.push(`⬇️ ${res.pulledCount} berkas dari Google Drive berhasil diunduh ke brankas lokal HP.`);
@@ -198,7 +234,7 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                         lines.push(`🧹 ${res.deletedCount} file mentah dibersihkan dari folder publik (tanpa jejak).`);
                     }
                     if (res.failCount > 0) {
-                        lines.push(`⚠️ ${res.failCount} berkas gagal diproses.`);
+                        lines.push(`⚠️ ${res.failCount} berkas dijadwalkan ulang otomatis (resumable).`);
                     }
                     if (lines.length === 0) {
                         lines.push('Brankas lokal Android dan Google Drive sudah 100% sinkron.');
@@ -516,19 +552,110 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                                 </View>
                             </View>
 
+                            {/* Dual-Engine Status Overview Card */}
+                            <View style={styles.card}>
+                                <Text style={styles.cardLabel}>STATUS DUAL-ENGINE (LOKAL &amp; BACKUP)</Text>
+
+                                {/* Engine 1: Local Encryption */}
+                                <View style={styles.engineRow}>
+                                    <View style={styles.engineIconBox}>
+                                        <SFSymbol
+                                            name="lock.fill"
+                                            size={15}
+                                            color={syncDetail?.localEncrypt?.active ? '#30D158' : '#0A84FF'}
+                                        />
+                                    </View>
+                                    <View style={{ flex: 1 }}>
+                                        <View style={styles.engineTitleRow}>
+                                            <Text style={styles.engineTitle}>1. Enkripsi Lokal (HP • Offline/Online)</Text>
+                                            <Text style={[
+                                                styles.engineStatusBadge,
+                                                { color: syncDetail?.localEncrypt?.active ? '#30D158' : (pendingAssets.length > 0 ? '#FF9F0A' : '#30D158') },
+                                            ]}>
+                                                {syncDetail?.localEncrypt?.active
+                                                    ? `${syncDetail.localEncrypt.current}/${syncDetail.localEncrypt.total} (${syncDetail.localEncrypt.percentage}%)`
+                                                    : (pendingAssets.length > 0 ? `${pendingAssets.length} siap` : 'Siap')}
+                                            </Text>
+                                        </View>
+                                        <Text style={styles.engineDesc} numberOfLines={1}>
+                                            {syncDetail?.localEncrypt?.active
+                                                ? (syncDetail.localEncrypt.filename || 'Mengenkripsi file ke brankas lokal...')
+                                                : 'Langsung mengenkripsi file baru tanpa menunggu koneksi internet.'}
+                                        </Text>
+                                    </View>
+                                </View>
+
+                                <View style={styles.divider} />
+
+                                {/* Engine 2: Cloud Backup */}
+                                <View style={styles.engineRow}>
+                                    <View style={[styles.engineIconBox, { backgroundColor: 'rgba(10, 132, 255, 0.14)' }]}>
+                                        <SFSymbol
+                                            name={syncDetail?.cloudBackup?.active ? 'cloud.arrow.up' : (pendingBackupCount > 0 ? 'clock' : 'cloud.checkmark')}
+                                            size={15}
+                                            color={syncDetail?.cloudBackup?.active ? '#0A84FF' : (pendingBackupCount > 0 ? '#FF9F0A' : '#30D158')}
+                                        />
+                                    </View>
+                                    <View style={{ flex: 1 }}>
+                                        <View style={styles.engineTitleRow}>
+                                            <Text style={styles.engineTitle}>2. Backup Google Drive (Resumable)</Text>
+                                            <Text style={[
+                                                styles.engineStatusBadge,
+                                                { color: syncDetail?.cloudBackup?.active ? '#0A84FF' : (pendingBackupCount > 0 ? '#FF9F0A' : '#30D158') },
+                                            ]}>
+                                                {syncDetail?.cloudBackup?.active
+                                                    ? `${syncDetail.cloudBackup.current}/${syncDetail.cloudBackup.total} (${syncDetail.cloudBackup.percentage}%)`
+                                                    : (pendingBackupCount > 0 ? `${pendingBackupCount} antre` : 'Terbackup')}
+                                            </Text>
+                                        </View>
+                                        <Text style={styles.engineDesc} numberOfLines={1}>
+                                            {syncDetail?.cloudBackup?.active
+                                                ? (syncDetail.cloudBackup.filename || 'Mencadangkan ke Google Drive...')
+                                                : (pendingBackupCount > 0
+                                                    ? `${pendingBackupCount} berkas sudah aman di HP, antre backup ke Drive.`
+                                                    : 'Seluruh berkas brankas lokal sudah dicadangkan di Google Drive.')}
+                                        </Text>
+                                    </View>
+                                </View>
+                            </View>
+
                             {/* Sync Action Area */}
                             {syncing ? (
                                 <View style={styles.syncingCard}>
-                                    <ActivityIndicator size="small" color="#0A84FF" style={{ marginBottom: 8 }} />
+                                    <ActivityIndicator size="small" color={syncDetail?.phase === 'local_encrypt' ? '#30D158' : '#0A84FF'} style={{ marginBottom: 8 }} />
                                     <Text style={styles.syncingTitle}>
-                                        Mengenkripsi &amp; Mengunggah ({progress.current} dari {progress.total})
+                                        {syncDetail?.phase === 'local_encrypt'
+                                            ? `Enkripsi Lokal HP (${progress.current} dari ${progress.total})`
+                                            : syncDetail?.phase === 'cloud_pull'
+                                                ? `Mengunduh dari Google Drive (${progress.current} dari ${progress.total})`
+                                                : `Backup ke Google Drive (${progress.current} dari ${progress.total})`}
                                     </Text>
                                     <View style={styles.progressBarBg}>
-                                        <View style={[styles.progressBarFill, { width: `${progress.percentage}%` }]} />
+                                        <View style={[
+                                            styles.progressBarFill,
+                                            {
+                                                width: `${progress.percentage}%`,
+                                                backgroundColor: syncDetail?.phase === 'local_encrypt' ? '#30D158' : '#0A84FF',
+                                            },
+                                        ]} />
                                     </View>
                                     <Text style={styles.syncingSubtitle} numberOfLines={1}>
-                                        {progress.currentFilename ? `Mengunggah: ${progress.currentFilename}` : 'Terenkripsi biner AES-256 menuju Google Drive...'}
+                                        {progress.currentFilename ? progress.currentFilename : 'Memproses berkas terenkripsi AES-256...'}
                                     </Text>
+
+                                    {/* Even while Cloud Backup is busy, allow instant local encryption if new files appeared! */}
+                                    {!syncDetail?.localEncrypt?.active && pendingAssets.length > 0 && (
+                                        <TouchableOpacity
+                                            style={[styles.syncBtn, { width: '100%', marginTop: 12, paddingVertical: 11, backgroundColor: '#30D158' }]}
+                                            onPress={handleEncryptLocalOnly}
+                                            activeOpacity={0.8}
+                                        >
+                                            <SFSymbol name="lock.fill" size={14} color="#000000" style={{ marginRight: 6 }} />
+                                            <Text style={[styles.syncBtnText, { fontSize: 14, color: '#000000' }]}>
+                                                Enkripsi {pendingAssets.length} File Baru Sekarang (Tanpa Tunggu Drive)
+                                            </Text>
+                                        </TouchableOpacity>
+                                    )}
 
                                     {/* Background Sync & Action Buttons */}
                                     <View style={styles.syncAuxRow}>
@@ -537,7 +664,7 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                                             onPress={() => {
                                                 Alert.alert(
                                                     'Hentikan Sinkronisasi?',
-                                                    'Apakah Anda ingin menghentikan proses upload yang sedang berjalan?',
+                                                    'Apakah Anda ingin menghentikan proses yang sedang berjalan? Progres upload resumable tetap tersimpan.',
                                                     [
                                                         { text: 'Lanjut Sync', style: 'cancel' },
                                                         {
@@ -567,7 +694,7 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                                     </View>
 
                                     <Text style={styles.bgSyncHint}>
-                                        🔒 Aman: Anda dapat beralih aplikasi atau mengunci HP, sinkronisasi tetap berjalan senyap di latar belakang.
+                                        🔒 Aman: Enkripsi lokal selalu instan (offline/online). Backup Drive tahan putus sinyal &amp; tidak pernah menghapus file lokal di HP.
                                     </Text>
                                 </View>
                             ) : (
@@ -580,8 +707,10 @@ export default function VaultSyncModal({ visible, onClose, onSyncCompleted }) {
                                     <SFSymbol name="arrow.clockwise" size={17} color="#ffffff" style={{ marginRight: 8 }} />
                                     <Text style={styles.syncBtnText}>
                                         {pendingAssets.length > 0
-                                            ? `Enkripsi ${pendingAssets.length} Foto & Backup 2 Arah`
-                                            : 'Sinkronkan Brankas ↔ Google Drive'}
+                                            ? `Enkripsi ${pendingAssets.length} Berkas & Backup Drive`
+                                            : pendingBackupCount > 0
+                                                ? `Backup ${pendingBackupCount} Berkas ke Google Drive`
+                                                : 'Sinkronkan Brankas ↔ Google Drive'}
                                     </Text>
                                 </TouchableOpacity>
                             )}
@@ -965,5 +1094,41 @@ const styles = StyleSheet.create({
             color: '#FF453A',
             fontSize: 12,
             fontWeight: '600',
+        },
+        engineRow: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            paddingVertical: 4,
+        },
+        engineIconBox: {
+            width: 32,
+            height: 32,
+            borderRadius: 10,
+            backgroundColor: 'rgba(48, 209, 88, 0.14)',
+            alignItems: 'center',
+            justifyContent: 'center',
+            marginRight: 10,
+        },
+        engineTitleRow: {
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            marginBottom: 2,
+        },
+        engineTitle: {
+            color: '#ffffff',
+            fontSize: 13,
+            fontWeight: '600',
+            flex: 1,
+            marginRight: 8,
+        },
+        engineStatusBadge: {
+            fontSize: 11.5,
+            fontWeight: '700',
+        },
+        engineDesc: {
+            color: '#8E8E93',
+            fontSize: 11.5,
+            lineHeight: 15,
         },
     });

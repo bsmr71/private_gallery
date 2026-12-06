@@ -374,11 +374,28 @@ export default function SFSymbol({ name, size = 24, color = '#ffffff', focused =
 
         // --- 17. SYNC & CLOUD ---
         case 'arrow.clockwise':
+        case 'arrow.triangle.2.circlepath':
         case 'sync': {
             return (
                 <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
                     <Path d="M20 11A8 8 0 0 0 4.5 8.5M4 4.5V8.5H8" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
                     <Path d="M4 13A8 8 0 0 0 19.5 15.5M20 19.5V15.5H16" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
+                </Svg>
+            );
+        }
+        case 'icloud':
+        case 'cloud': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Path d="M17.5 19H6.5C4.01 19 2 16.99 2 14.5C2 12.19 3.73 10.28 6.01 10.03C6.5 6.64 9.4 4 12.9 4C16.5 4 19.46 6.78 19.88 10.3C21.66 10.84 23 12.51 23 14.5C23 16.99 20.99 19 18.5 19" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
+                </Svg>
+            );
+        }
+        case 'cloud.arrow.down': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Path d="M17.5 19H6.5C4.01 19 2 16.99 2 14.5C2 12.19 3.73 10.28 6.01 10.03C6.5 6.64 9.4 4 12.9 4C16.5 4 19.46 6.78 19.88 10.3C21.66 10.84 23 12.51 23 14.5C23 16.99 20.99 19 18.5 19" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
+                    <Path d="M12 10.5V16M12 16L9.5 13.5M12 16L14.5 13.5" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
                 </Svg>
             );
         }
@@ -390,11 +407,61 @@ export default function SFSymbol({ name, size = 24, color = '#ffffff', focused =
                 </Svg>
             );
         }
-        case 'cloud.checkmark': {
+        case 'cloud.checkmark':
+        case 'checkmark.cloud.fill': {
             return (
                 <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
                     <Path d="M17.5 19H6.5C4.01 19 2 16.99 2 14.5C2 12.19 3.73 10.28 6.01 10.03C6.5 6.64 9.4 4 12.9 4C16.5 4 19.46 6.78 19.88 10.3C21.66 10.84 23 12.51 23 14.5C23 16.99 20.99 19 18.5 19" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
                     <Path d="M9 13.5L11.5 16L15.5 11.5" stroke={color} strokeWidth={strokeWidth * 1.1} strokeLinecap="round" strokeLinejoin="round" />
+                </Svg>
+            );
+        }
+        case 'checkmark.circle.fill': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Circle cx="12" cy="12" r="10" fill={color} />
+                    <Path d="M7.5 12.5L10.5 15.5L16.5 9" stroke="#000000" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" />
+                </Svg>
+            );
+        }
+        case 'xmark.circle': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Circle cx="12" cy="12" r="9.5" stroke={color} strokeWidth={strokeWidth} />
+                    <Path d="M9 9L15 15M15 9L9 15" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+                </Svg>
+            );
+        }
+        case 'exclamationmark.triangle':
+        case 'exclamationmark.triangle.fill': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Path d="M10.29 3.86L1.82 18A2 2 0 0 0 3.53 21H20.47A2 2 0 0 0 22.18 18L13.71 3.86A2 2 0 0 0 10.29 3.86Z" stroke={color} strokeWidth={strokeWidth} strokeLinejoin="round" />
+                    <Path d="M12 9V13.5" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
+                    <Circle cx="12" cy="17" r="1" fill={color} />
+                </Svg>
+            );
+        }
+        case 'clock': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Circle cx="12" cy="12" r="9.5" stroke={color} strokeWidth={strokeWidth} />
+                    <Path d="M12 7V12L15.5 14" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
+                </Svg>
+            );
+        }
+        case 'bolt.fill': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill={color} style={style}>
+                    <Path d="M13 2L4 14H11L10 22L20 10H13L13 2Z" />
+                </Svg>
+            );
+        }
+        case 'bolt.slash': {
+            return (
+                <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" style={style}>
+                    <Path d="M13 2L4 14H11L10 22L20 10H13L13 2Z" stroke={color} strokeWidth={strokeWidth} strokeLinejoin="round" />
+                    <Path d="M3 3L21 21" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" />
                 </Svg>
             );
         }

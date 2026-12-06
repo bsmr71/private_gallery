@@ -28,16 +28,19 @@ TaskManager.defineTask(BACKGROUND_VAULT_SYNC_TASK, async () => {
         }
 
         const folderUri = await StorageService.getVaultDirectoryUri();
-        if (!folderUri) {
-            console.log('[BackgroundSyncService] Skipping: No vault folder configured');
+        const { LocalVaultService } = require('./localVaultService');
+        const pendingBackups = await LocalVaultService.getPendingBackupEntries({ includeBackoff: true });
+
+        if (!folderUri && (!pendingBackups || pendingBackups.length === 0)) {
+            console.log('[BackgroundSyncService] Skipping: No vault folder configured and no pending local backups');
             return BackgroundFetch.BackgroundFetchResult.NoData;
         }
 
-        // Trigger sync if pending files exist
+        // Trigger decoupled local encryption + resilient Drive backup
         const result = await SyncService.triggerAutoSyncIfPending();
 
-        if (result && result.successCount > 0) {
-            console.log(`[BackgroundSyncService] Background sync finished: ${result.successCount} files synced.`);
+        if (result && ((result.successCount || 0) > 0 || (result.backedUpCount || 0) > 0 || (result.pulledCount || 0) > 0)) {
+            console.log(`[BackgroundSyncService] Background sync finished: local=${result.successCount || 0}, backedUp=${result.backedUpCount || 0}, pulled=${result.pulledCount || 0}`);
             return BackgroundFetch.BackgroundFetchResult.NewData;
         }
 

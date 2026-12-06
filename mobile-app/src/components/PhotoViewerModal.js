@@ -176,14 +176,15 @@ export default function PhotoViewerModal({
         isCurrentVideoRef.current = isCurrentVideo;
     }, [isCurrentVideo]);
 
-    const activeLocalUri = activeItem ? (LocalVaultService.getLocalUri(activeItem) || (activeItem.localUri && !activeItem.localUri.includes('.enc') ? activeItem.localUri : null)) : null;
+    const hasActiveLocalVault = activeItem ? LocalVaultService.hasLocalMedia(activeItem) : false;
+    const activeLocalThumbUri = activeItem ? (LocalVaultService.getLocalThumbUri(activeItem) || activeItem.thumbnail_url || null) : null;
 
-    // Auto-cache full photo to local vault in background when viewing
+    // Auto-cache full photo to local vault in background when viewing a cloud-only Drive item
     useEffect(() => {
-        if (visible && activeItem && !activeLocalUri && !isCurrentVideo) {
+        if (visible && activeItem && !hasActiveLocalVault && !isCurrentVideo) {
             LocalVaultService.cacheMediaFromCloud(activeItem);
         }
-    }, [visible, activeItem, activeLocalUri, isCurrentVideo]);
+    }, [visible, activeItem, hasActiveLocalVault, isCurrentVideo]);
 
     // PanResponder for smooth sliding gestures:
     // - Slide Left / Right: Navigate to Next / Prev item (for photos)
@@ -396,7 +397,7 @@ export default function PhotoViewerModal({
                     onPress: async () => {
                         setDownloading(true);
                         try {
-                            let shareTargetUri = activeLocalUri;
+                            let shareTargetUri = await LocalVaultService.getPlayableLocalUri(activeItem);
                             const isVideo = Boolean(
                                 activeItem.type === 'video' ||
                                 (activeItem.mime_type && activeItem.mime_type.includes('video'))
@@ -410,10 +411,14 @@ export default function PhotoViewerModal({
 
                             if (!shareTargetUri) {
                                 const rawUrl = activeItem.download_url || activeItem.stream_url;
-                                const downloadUrl = MediaUrlHelper.resolve(rawUrl);
-                                const tempLocalUri = `${FileSystemLegacy.cacheDirectory}${Date.now()}_${safeLocalName}`;
-                                const downloadRes = await FileSystemLegacy.downloadAsync(downloadUrl, tempLocalUri);
-                                shareTargetUri = downloadRes.uri;
+                                if (rawUrl) {
+                                    const downloadUrl = MediaUrlHelper.resolve(rawUrl);
+                                    const tempLocalUri = `${FileSystemLegacy.cacheDirectory}${Date.now()}_${safeLocalName}`;
+                                    const downloadRes = await FileSystemLegacy.downloadAsync(downloadUrl, tempLocalUri);
+                                    shareTargetUri = downloadRes.uri;
+                                } else {
+                                    throw new Error('Berkas belum selesai diunduh ke penyimpanan lokal HP.');
+                                }
                             }
 
                             const isSharingAvailable = await Sharing.isAvailableAsync();
@@ -561,11 +566,11 @@ export default function PhotoViewerModal({
                             style={styles.viewportPressable}
                             onPress={toggleChrome}
                         >
-                            {/* Base Layer: Instant crisp thumbnail (already in cache, 0ms, eliminates black blank screen) */}
-                            {Boolean(activeItem.thumbnail_url) && (
+                            {/* Base Layer: Instant 720px local/cloud thumbnail (0ms, eliminates black blank screen) */}
+                            {Boolean(activeLocalThumbUri) && (
                                 <SecureImage
                                     key={`thumb-${activeItem.id}`}
-                                    source={activeItem.thumbnail_url}
+                                    source={activeLocalThumbUri}
                                     mediaId={null}
                                     style={[styles.mainImage, styles.layerAbsolute]}
                                     resizeMode="contain"
@@ -574,13 +579,13 @@ export default function PhotoViewerModal({
                                 />
                             )}
 
-                            {/* Top Layer: Full-resolution image (fades in smoothly over thumbnail) */}
+                            {/* Top Layer: 100% Full-resolution decrypted original image (fades in smoothly over thumbnail) */}
                             <SecureImage
                                 key={`full-${activeItem.id}`}
-                                source={activeItem.stream_url || activeItem.thumbnail_url}
-                                fallbackSource={activeItem.thumbnail_url}
-                                placeholderSource={activeItem.thumbnail_url}
-                                mediaId={activeItem.id}
+                                source={activeItem.stream_url || activeLocalThumbUri}
+                                fallbackSource={activeLocalThumbUri}
+                                placeholderSource={activeLocalThumbUri}
+                                mediaId={activeItem}
                                 style={[
                                     styles.mainImage,
                                     styles.layerAbsolute,

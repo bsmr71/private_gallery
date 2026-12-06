@@ -1,6 +1,7 @@
 import * as FileSystemLegacy from 'expo-file-system/legacy';
 import * as ImageManipulator from 'expo-image-manipulator';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Image as RNImage } from 'react-native';
 import { SecurityService } from './securityService';
 import { MediaUrlHelper } from './mediaUrl';
 import { CryptoService } from './cryptoService';
@@ -12,7 +13,11 @@ const INDEX_KEY = '@vault_local_files_index';
 const CATALOG_KEY = '@vault_offline_catalog';
 const STATS_KEY = '@vault_offline_stats';
 
-// In-memory index cache for 0ms synchronous lookups: Map<mediaId, { localUri, filename, size, mimeType, cachedAt }>
+const THUMB_VERSION = 2;
+const THUMB_SHORT_SIDE = 720;
+const THUMB_JPEG_QUALITY = 0.88;
+
+// In-memory index cache for 0ms synchronous lookups: Map<mediaId, Entry>
 let localFilesMap = new Map();
 let isInitialized = false;
 const activeDownloads = new Set();
@@ -20,7 +25,122 @@ const visibleDownloadQueue = [];
 let activeVisibleWorkers = 0;
 const MAX_VISIBLE_WORKERS = 4;
 const activeThumbBuilds = new Map();
+const activeDecryptions = new Map();
+const thumbUpgradeQueue = [];
+const queuedThumbUpgradeKeys = new Set();
+const failedThumbUpgradeKeys = new Set();
+let activeThumbUpgradeWorkers = 0;
+const MAX_THUMB_UPGRADE_WORKERS = 2;
+let persistDebounceTimer = null;
 const listeners = new Set();
+
+function upgradeDriveThumbnailUrl(url) {
+    if (!url || typeof url !== 'string') return null;
+    if (url.includes('gallery.bsmrlab.com')) return null;
+    if (/=s\d+/.test(url)) return url.replace(/=s\d+/, '=s1024');
+    if (/=w\d+-h\d+/.test(url)) return url.replace(/=w\d+-h\d+/, '=s1024');
+    return url;
+}
+
+function getImageDimensions(uri) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (!settled) {
+                settled = true;
+                resolve(null);
+            }
+        }, 1500);
+
+        try {
+            RNImage.getSize(
+                uri,
+                (width, height) => {
+                    if (!settled) {
+                        settled = true;
+                        clearTimeout(timer);
+                        resolve({ width, height });
+                    }
+                },
+                () => {
+                    if (!settled) {
+                        settled = true;
+                        clearTimeout(timer);
+                        resolve(null);
+                    }
+                }
+            );
+        } catch (e) {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve(null);
+            }
+        }
+    });
+}
+
+async function generateCrispThumbFile(sourceImageUri, key) {
+    const safeKey = String(key).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const thumbDest = `${VAULT_DIR}thumb_v${THUMB_VERSION}_${safeKey}.jpg`;
+    let actions = [{ resize: { width: THUMB_SHORT_SIDE } }];
+
+    const dims = await getImageDimensions(sourceImageUri);
+    if (dims && dims.width > 0 && dims.height > 0) {
+        const shortSide = Math.min(dims.width, dims.height);
+        if (shortSide <= THUMB_SHORT_SIDE) {
+            // Keep original dimensions if already <= 720px on short side (never upscale!)
+            actions = [];
+        } else if (dims.width >= dims.height) {
+            // Landscape: pin height to 720px so 1:1 grid cover crop stays full 720x720 HD
+            actions = [{ resize: { height: THUMB_SHORT_SIDE } }];
+        } else {
+            // Portrait: pin width to 720px so 1:1 grid cover crop stays full 720x720 HD
+            actions = [{ resize: { width: THUMB_SHORT_SIDE } }];
+        }
+    }
+
+    const manipulated = await ImageManipulator.manipulateAsync(
+        sourceImageUri,
+        actions,
+        { compress: THUMB_JPEG_QUALITY, format: ImageManipulator.SaveFormat.JPEG }
+    );
+
+    if (manipulated && manipulated.uri) {
+        await FileSystemLegacy.copyAsync({ from: manipulated.uri, to: thumbDest });
+        try { await FileSystemLegacy.deleteAsync(manipulated.uri, { idempotent: true }); } catch (e) { }
+        return thumbDest;
+    }
+    return null;
+}
+
+function resolveBackupStatus(entry) {
+    if (!entry) return 'cloud_only';
+    if (entry.driveFileId) return 'backed_up';
+    if (entry.backupStatus) return entry.backupStatus;
+    return entry.pendingBackup ? 'pending_backup' : 'backed_up';
+}
+
+function resolvePlayableExtension(entry) {
+    const isVideo = Boolean(
+        (entry.mimeType && entry.mimeType.includes('video')) ||
+        (entry.filename && entry.filename.match(/\.(mp4|mov|m4v|3gp|webm|mkv|avi)(\.enc)?$/i))
+    );
+    if (isVideo) {
+        const raw = (entry.filename || '').replace(/\.enc$/i, '');
+        const ext = raw.includes('.') ? raw.split('.').pop().toLowerCase() : 'mp4';
+        return ['mp4', 'mov', 'm4v', '3gp', 'webm', 'mkv'].includes(ext) ? ext : 'mp4';
+    }
+    const raw = (entry.filename || '').replace(/\.enc$/i, '');
+    const ext = raw.includes('.') ? raw.split('.').pop().toLowerCase() : '';
+    if (['jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'heif', 'bmp'].includes(ext)) {
+        return ext;
+    }
+    if (entry.mimeType && entry.mimeType.includes('png')) return 'png';
+    if (entry.mimeType && entry.mimeType.includes('webp')) return 'webp';
+    if (entry.mimeType && entry.mimeType.includes('gif')) return 'gif';
+    return 'jpg';
+}
 
 function notifyListeners() {
     listeners.forEach((listener) => {
@@ -138,17 +258,27 @@ export const LocalVaultService = {
                     if (mediaId && !localFilesMap.has(String(mediaId))) {
                         const fileInfo = await FileSystemLegacy.getInfoAsync(fileUri);
                         if (fileInfo.exists && (!fileInfo.size || fileInfo.size >= 512)) {
-                            const thumbUri = `${VAULT_DIR}thumb_${mediaId}.jpg`;
-                            const thumbInfo = await FileSystemLegacy.getInfoAsync(thumbUri);
+                            const safeKey = String(mediaId).replace(/[^a-zA-Z0-9._-]/g, '_');
+                            const thumbV2Uri = `${VAULT_DIR}thumb_v${THUMB_VERSION}_${safeKey}.jpg`;
+                            const thumbV1Uri = `${VAULT_DIR}thumb_${mediaId}.jpg`;
+                            const thumbV2Info = await FileSystemLegacy.getInfoAsync(thumbV2Uri);
+                            const thumbV1Info = thumbV2Info.exists ? { exists: false } : await FileSystemLegacy.getInfoAsync(thumbV1Uri);
+
+                            const resolvedThumbUri = thumbV2Info.exists
+                                ? thumbV2Uri
+                                : (thumbV1Info.exists ? thumbV1Uri : (isEncFile || isVideo ? null : fileUri));
 
                             const entry = {
                                 mediaId: String(mediaId),
                                 localUri: fileUri,
-                                localThumbUri: thumbInfo.exists ? thumbUri : (isEncFile || isVideo ? null : fileUri),
+                                localThumbUri: resolvedThumbUri,
+                                thumbVersion: thumbV2Info.exists ? THUMB_VERSION : (thumbV1Info.exists ? 1 : 0),
                                 filename: filename,
                                 size: fileInfo.size || 0,
                                 mimeType: isVideo ? 'video/mp4' : 'image/jpeg',
                                 isEncrypted: isEncFile,
+                                pendingBackup: String(mediaId).startsWith('local_'),
+                                backupStatus: String(mediaId).startsWith('local_') ? 'pending_backup' : 'backed_up',
                                 cachedAt: fileInfo.modificationTime ? fileInfo.modificationTime * 1000 : Date.now(),
                             };
 
@@ -294,22 +424,41 @@ export const LocalVaultService = {
         const mediaId = entry.mediaId || (typeof mediaIdOrItem === 'object' ? mediaIdOrItem.id : mediaIdOrItem);
 
         if (entry.isEncrypted || entry.localUri.endsWith('.enc')) {
-            const ext = (entry.mimeType && entry.mimeType.includes('video')) ? 'mp4' : 'jpg';
-            const cachePlayUri = `${FileSystemLegacy.cacheDirectory}transient_play_${mediaId}.${ext}`;
-            try {
-                const info = await FileSystemLegacy.getInfoAsync(cachePlayUri);
-                if (!info.exists || (info.size !== undefined && info.size < 512)) {
-                    await CryptoService.decryptFile(entry.localUri, cachePlayUri);
-                }
-                const verified = await FileSystemLegacy.getInfoAsync(cachePlayUri);
-                if (verified.exists && verified.size >= 512) {
-                    return cachePlayUri;
-                }
-            } catch (e) {
-                console.warn('[LocalVaultService] Failed to decrypt local file for playback:', e);
-                return null;
+            const safeKey = String(mediaId).replace(/[^a-zA-Z0-9._-]/g, '_');
+            const ext = resolvePlayableExtension(entry);
+            const cachePlayUri = `${FileSystemLegacy.cacheDirectory}transient_play_${safeKey}.${ext}`;
+
+            if (activeDecryptions.has(cachePlayUri)) {
+                return await activeDecryptions.get(cachePlayUri);
             }
-            return null;
+
+            const decryptPromise = (async () => {
+                const tempDecryptUri = `${cachePlayUri}.tmp_${Date.now()}`;
+                try {
+                    const info = await FileSystemLegacy.getInfoAsync(cachePlayUri);
+                    if (info.exists && info.size >= 512) {
+                        return cachePlayUri;
+                    }
+
+                    await CryptoService.decryptFile(entry.localUri, tempDecryptUri);
+                    const verified = await FileSystemLegacy.getInfoAsync(tempDecryptUri);
+                    if (verified.exists && verified.size >= 512) {
+                        try { await FileSystemLegacy.deleteAsync(cachePlayUri, { idempotent: true }); } catch (e) { }
+                        await FileSystemLegacy.moveAsync({ from: tempDecryptUri, to: cachePlayUri });
+                        return cachePlayUri;
+                    }
+                } catch (e) {
+                    console.warn('[LocalVaultService] Failed to decrypt local file for playback:', e);
+                    try { await FileSystemLegacy.deleteAsync(tempDecryptUri, { idempotent: true }); } catch (delErr) { }
+                    return null;
+                } finally {
+                    activeDecryptions.delete(cachePlayUri);
+                }
+                return null;
+            })();
+
+            activeDecryptions.set(cachePlayUri, decryptPromise);
+            return await decryptPromise;
         }
 
         // Verify unencrypted file exists on disk and is non-empty
@@ -375,7 +524,102 @@ export const LocalVaultService = {
     },
 
     /**
-     * Lazily generate & cache a local JPEG thumbnail inside VAULT_DIR (.nomedia) for an encrypted photo.
+     * Check synchronously whether an existing local photo thumbnail is legacy v1 (360px)
+     * and should be lazily upgraded in background to crisp 720px HD (thumbVersion = 2).
+     */
+    needsThumbUpgrade(mediaIdOrItem) {
+        if (!mediaIdOrItem || SecurityService.isDecoyMode()) return false;
+        const entry = this._resolveEntry(mediaIdOrItem);
+        if (!entry || !entry.localUri) return false;
+        if ((entry.thumbVersion || 0) >= THUMB_VERSION) return false;
+
+        const key = String(entry.mediaId || '');
+        if (!key || failedThumbUpgradeKeys.has(key)) return false;
+
+        const isVideo = Boolean(
+            (entry.mimeType && entry.mimeType.includes('video')) ||
+            (entry.filename && entry.filename.match(/\.(mp4|mov|m4v|3gp|webm|mkv|avi)(\.enc)?$/i))
+        );
+        if (isVideo) return false;
+
+        // If unencrypted image is rendered directly from its full original file, it is already crisp!
+        if (!entry.isEncrypted && entry.localThumbUri === entry.localUri) {
+            return false;
+        }
+
+        // Only upgrade when an older v1 thumbnail exists (missing thumbs are built by getOrCreateLocalThumbUri)
+        return Boolean(entry.localThumbUri && !entry.localThumbUri.includes(`thumb_v${THUMB_VERSION}_`));
+    },
+
+    /**
+     * Queue a legacy v1 (360px) local thumbnail for non-blocking background upgrade to crisp 720px HD.
+     * Runs strictly locally from the encrypted .enc file (0 network calls, max 2 concurrent workers).
+     */
+    queueThumbUpgrade(mediaIdOrItem) {
+        if (!this.needsThumbUpgrade(mediaIdOrItem)) return;
+        const entry = this._resolveEntry(mediaIdOrItem);
+        if (!entry || !entry.mediaId) return;
+
+        const key = String(entry.mediaId);
+        if (queuedThumbUpgradeKeys.has(key) || failedThumbUpgradeKeys.has(key)) return;
+
+        queuedThumbUpgradeKeys.add(key);
+        thumbUpgradeQueue.unshift(entry);
+        if (thumbUpgradeQueue.length > 48) {
+            const dropped = thumbUpgradeQueue.pop();
+            if (dropped && dropped.mediaId) queuedThumbUpgradeKeys.delete(String(dropped.mediaId));
+        }
+
+        const runNext = () => {
+            while (activeThumbUpgradeWorkers < MAX_THUMB_UPGRADE_WORKERS && thumbUpgradeQueue.length > 0) {
+                const nextEntry = thumbUpgradeQueue.shift();
+                if (!nextEntry || !nextEntry.mediaId) break;
+                const nextKey = String(nextEntry.mediaId);
+                if ((nextEntry.thumbVersion || 0) >= THUMB_VERSION) {
+                    queuedThumbUpgradeKeys.delete(nextKey);
+                    continue;
+                }
+
+                activeThumbUpgradeWorkers++;
+                (async () => {
+                    try {
+                        const playableUri = await this.getPlayableLocalUri(nextKey);
+                        if (!playableUri) {
+                            failedThumbUpgradeKeys.add(nextKey);
+                            return;
+                        }
+                        const oldThumbUri = nextEntry.localThumbUri;
+                        const newThumbUri = await generateCrispThumbFile(playableUri, nextKey);
+                        if (newThumbUri) {
+                            nextEntry.localThumbUri = newThumbUri;
+                            nextEntry.thumbVersion = THUMB_VERSION;
+                            if (nextEntry.itemData && (!nextEntry.itemData.thumbnail_url || String(nextEntry.itemData.thumbnail_url).startsWith('file://'))) {
+                                nextEntry.itemData.thumbnail_url = newThumbUri;
+                            }
+                            if (oldThumbUri && oldThumbUri !== newThumbUri && oldThumbUri !== nextEntry.localUri) {
+                                FileSystemLegacy.deleteAsync(oldThumbUri, { idempotent: true }).catch(() => { });
+                            }
+                            notifyListeners();
+                            this._schedulePersistIndex();
+                        } else {
+                            failedThumbUpgradeKeys.add(nextKey);
+                        }
+                    } catch (e) {
+                        failedThumbUpgradeKeys.add(nextKey);
+                    } finally {
+                        queuedThumbUpgradeKeys.delete(nextKey);
+                        activeThumbUpgradeWorkers--;
+                        runNext();
+                    }
+                })();
+            }
+        };
+
+        runNext();
+    },
+
+    /**
+     * Lazily generate & cache a crisp 720px HD local JPEG thumbnail inside VAULT_DIR (.nomedia) for an encrypted photo.
      * Runs 100% locally on Android with ZERO network requests.
      */
     async getOrCreateLocalThumbUri(mediaIdOrItem) {
@@ -389,7 +633,7 @@ export const LocalVaultService = {
 
         const isVideo = Boolean(
             (entry.mimeType && entry.mimeType.includes('video')) ||
-            (entry.filename && entry.filename.match(/\.(mp4|mov|m4v|3gp|webm|mkv|avi)$/i))
+            (entry.filename && entry.filename.match(/\.(mp4|mov|m4v|3gp|webm|mkv|avi)(\.enc)?$/i))
         );
         if (isVideo) return null;
 
@@ -400,11 +644,14 @@ export const LocalVaultService = {
 
         const buildPromise = (async () => {
             try {
-                const thumbDest = `${VAULT_DIR}thumb_${key}.jpg`;
+                const safeKey = key.replace(/[^a-zA-Z0-9._-]/g, '_');
+                const thumbDest = `${VAULT_DIR}thumb_v${THUMB_VERSION}_${safeKey}.jpg`;
                 const existingThumbInfo = await FileSystemLegacy.getInfoAsync(thumbDest);
                 if (existingThumbInfo.exists && (!existingThumbInfo.size || existingThumbInfo.size >= 512)) {
                     entry.localThumbUri = thumbDest;
-                    await this._persistIndex();
+                    entry.thumbVersion = THUMB_VERSION;
+                    this._schedulePersistIndex();
+                    notifyListeners();
                     return thumbDest;
                 }
 
@@ -414,16 +661,7 @@ export const LocalVaultService = {
 
                 let createdThumbUri = null;
                 try {
-                    const manipulated = await ImageManipulator.manipulateAsync(
-                        playableUri,
-                        [{ resize: { width: 360 } }],
-                        { compress: 0.72, format: ImageManipulator.SaveFormat.JPEG }
-                    );
-                    if (manipulated && manipulated.uri) {
-                        await FileSystemLegacy.copyAsync({ from: manipulated.uri, to: thumbDest });
-                        try { await FileSystemLegacy.deleteAsync(manipulated.uri, { idempotent: true }); } catch (e) { }
-                        createdThumbUri = thumbDest;
-                    }
+                    createdThumbUri = await generateCrispThumbFile(playableUri, key);
                 } catch (manipErr) {
                     // Fallback: copy decrypted image directly as thumbnail
                     await FileSystemLegacy.copyAsync({ from: playableUri, to: thumbDest });
@@ -432,7 +670,12 @@ export const LocalVaultService = {
 
                 if (createdThumbUri) {
                     entry.localThumbUri = createdThumbUri;
-                    await this._persistIndex();
+                    entry.thumbVersion = THUMB_VERSION;
+                    if (entry.itemData) {
+                        entry.itemData.thumbnail_url = createdThumbUri;
+                    }
+                    this._schedulePersistIndex();
+                    notifyListeners();
                     return createdThumbUri;
                 }
             } catch (err) {
@@ -452,7 +695,42 @@ export const LocalVaultService = {
      */
     getLocalCount() {
         if (SecurityService.isDecoyMode()) return 0;
-        return localFilesMap.size;
+        const seen = new Set();
+        for (const entry of localFilesMap.values()) {
+            if (entry && entry.localUri) seen.add(entry.localUri);
+        }
+        return seen.size;
+    },
+
+    /**
+     * Synchronously count unique local vault items currently waiting for Google Drive backup.
+     */
+    getPendingBackupCount() {
+        if (SecurityService.isDecoyMode()) return 0;
+        const seen = new Set();
+        let count = 0;
+        for (const entry of localFilesMap.values()) {
+            if (!entry || !entry.localUri || seen.has(entry.localUri)) continue;
+            seen.add(entry.localUri);
+            const status = resolveBackupStatus(entry);
+            if (!entry.driveFileId && status !== 'backed_up') {
+                count++;
+            }
+        }
+        return count;
+    },
+
+    /**
+     * Debounced persist for background thumbnail upgrades so fast scrolling stays 60fps.
+     */
+    _schedulePersistIndex() {
+        if (persistDebounceTimer) {
+            clearTimeout(persistDebounceTimer);
+        }
+        persistDebounceTimer = setTimeout(() => {
+            persistDebounceTimer = null;
+            this._persistIndex().catch(() => { });
+        }, 1200);
     },
 
     /**
@@ -543,6 +821,9 @@ export const LocalVaultService = {
             const albumName = entry.albumName || itemData.album_name || (itemData.album && itemData.album.name) || null;
             const resolvedAlbumId = itemData.album_id || (albumName ? `local_${albumName.toLowerCase()}` : null);
 
+            const backupStatus = resolveBackupStatus(entry);
+            const cleanRemoteThumb = upgradeDriveThumbnailUrl(itemData.thumbnail_url);
+
             list.push({
                 id: String(entry.driveFileId || entry.mediaId || idStr),
                 local_media_id: String(entry.mediaId || idStr),
@@ -552,7 +833,7 @@ export const LocalVaultService = {
                 type: isVideo ? 'video' : 'image',
                 mime_type: entry.mimeType || itemData.mime_type || (isVideo ? 'video/mp4' : 'image/jpeg'),
                 size: entry.size || itemData.size || 0,
-                thumbnail_url: safeThumb || (itemData.thumbnail_url && !String(itemData.thumbnail_url).includes('gallery.bsmrlab.com') ? itemData.thumbnail_url : null),
+                thumbnail_url: safeThumb || cleanRemoteThumb,
                 stream_url: safePlayable,
                 download_url: safePlayable,
                 is_favorite: Boolean(itemData.is_favorite),
@@ -560,9 +841,12 @@ export const LocalVaultService = {
                 formatted_date: itemData.formatted_date || '',
                 album_id: resolvedAlbumId,
                 album_name: albumName,
-                pending_backup: Boolean(entry.pendingBackup),
+                pending_backup: backupStatus !== 'backed_up',
+                backup_status: backupStatus,
+                backup_error: entry.backupLastError || null,
                 is_local_only: !entry.driveFileId,
                 is_locally_cached: true,
+                is_encrypted: Boolean(entry.isEncrypted),
                 localUri: entry.localUri,
                 localThumbUri: safeThumb,
                 _cachedAt: entry.cachedAt || 0,
@@ -583,9 +867,7 @@ export const LocalVaultService = {
                         if (seenDriveIds.has(dId)) continue;
                         seenDriveIds.add(dId);
 
-                        const cleanThumb = (it.thumbnail_url && !String(it.thumbnail_url).includes('gallery.bsmrlab.com'))
-                            ? it.thumbnail_url
-                            : null;
+                        const cleanThumb = upgradeDriveThumbnailUrl(it.thumbnail_url);
                         list.push({
                             ...it,
                             id: dId,
@@ -593,6 +875,8 @@ export const LocalVaultService = {
                             thumbnail_url: cleanThumb,
                             stream_url: null,
                             download_url: null,
+                            backup_status: 'cloud_only',
+                            pending_backup: false,
                             is_locally_cached: false,
                         });
                     }
@@ -625,7 +909,7 @@ export const LocalVaultService = {
     },
 
     /**
-     * Retrieve live local vault gallery stats (100% computed from local files on phone).
+     * Retrieve live local vault gallery stats (100% computed from local files & Drive catalog).
      */
     async getOfflineStats() {
         await this.init();
@@ -633,6 +917,9 @@ export const LocalVaultService = {
         let images = 0;
         let videos = 0;
         let favorites = 0;
+        let pendingBackup = 0;
+        let backedUp = 0;
+        let cloudOnly = 0;
         const albumSet = new Set();
 
         for (const it of items) {
@@ -640,6 +927,9 @@ export const LocalVaultService = {
             else images++;
             if (it.is_favorite) favorites++;
             if (it.album_name) albumSet.add(it.album_name.toLowerCase());
+            if (it.backup_status === 'cloud_only') cloudOnly++;
+            else if (it.pending_backup || it.backup_status === 'pending_backup' || it.backup_status === 'backing_up' || it.backup_status === 'backup_retry') pendingBackup++;
+            else backedUp++;
         }
 
         return {
@@ -648,6 +938,9 @@ export const LocalVaultService = {
             videos,
             favorites,
             albums: albumSet.size,
+            pendingBackup,
+            backedUp,
+            cloudOnly,
         };
     },
 
@@ -706,63 +999,51 @@ export const LocalVaultService = {
                 });
             }
 
-            // Copy or generate lightweight local thumbnail into private vault sandbox (.nomedia)
+            // Copy or generate crisp 720px HD local thumbnail into private vault sandbox (.nomedia)
             // so grid scrolling is 0ms instant & 100% offline even when main file is encrypted .enc!
             let savedThumbUri = null;
+            let savedThumbVersion = 0;
+            const safeThumbKey = String(mediaId).replace(/[^a-zA-Z0-9._-]/g, '_');
+
             if (extraMeta.localThumbUri) {
                 try {
                     const thumbInfo = await FileSystemLegacy.getInfoAsync(extraMeta.localThumbUri);
                     if (thumbInfo.exists) {
-                        const thumbDest = `${VAULT_DIR}thumb_${mediaId}.jpg`;
+                        const thumbDest = `${VAULT_DIR}thumb_v${THUMB_VERSION}_${safeThumbKey}.jpg`;
                         await FileSystemLegacy.copyAsync({ from: extraMeta.localThumbUri, to: thumbDest });
                         savedThumbUri = thumbDest;
+                        savedThumbVersion = THUMB_VERSION;
                     }
                 } catch (tErr) {
                     console.warn('[LocalVaultService] Thumbnail save warning:', tErr);
                 }
             } else if (!isVideo && !extraMeta.alreadyEncrypted) {
                 try {
-                    const thumbDest = `${VAULT_DIR}thumb_${mediaId}.jpg`;
-                    const manipulated = await ImageManipulator.manipulateAsync(
-                        sourceUri,
-                        [{ resize: { width: 360 } }],
-                        { compress: 0.72, format: ImageManipulator.SaveFormat.JPEG }
-                    );
-                    if (manipulated && manipulated.uri) {
-                        await FileSystemLegacy.copyAsync({ from: manipulated.uri, to: thumbDest });
-                        try { await FileSystemLegacy.deleteAsync(manipulated.uri, { idempotent: true }); } catch (e) { }
-                        savedThumbUri = thumbDest;
-                    }
+                    savedThumbUri = await generateCrispThumbFile(sourceUri, mediaId);
+                    if (savedThumbUri) savedThumbVersion = THUMB_VERSION;
                 } catch (photoThumbErr) {
                     // Non-fatal: will be lazily generated on first render if needed
                 }
             } else if (extraMeta.alreadyEncrypted && CryptoService.isNativeCryptoAvailable()) {
-                // Downloaded .enc from Google Drive: decrypt to temp once to build instant 0ms local thumbnail!
-                const tempDecUri = `${FileSystemLegacy.cacheDirectory}thumb_dec_${mediaId}_${Date.now()}.${isVideo ? 'mp4' : 'jpg'}`;
+                // Downloaded .enc from Google Drive: decrypt to temp once to build instant 0ms crisp 720px HD local thumbnail!
+                const tempDecUri = `${FileSystemLegacy.cacheDirectory}thumb_dec_${safeThumbKey}_${Date.now()}.${isVideo ? 'mp4' : 'jpg'}`;
                 try {
                     await CryptoService.decryptFile(finalTargetUri, tempDecUri);
-                    const thumbDest = `${VAULT_DIR}thumb_${mediaId}.jpg`;
+                    const thumbDest = `${VAULT_DIR}thumb_v${THUMB_VERSION}_${safeThumbKey}.jpg`;
                     if (isVideo) {
                         const VideoThumbnails = require('expo-video-thumbnails');
                         if (VideoThumbnails?.getThumbnailAsync) {
-                            const vt = await VideoThumbnails.getThumbnailAsync(tempDecUri, { time: 500, quality: 0.75 });
+                            const vt = await VideoThumbnails.getThumbnailAsync(tempDecUri, { time: 500, quality: THUMB_JPEG_QUALITY });
                             if (vt?.uri) {
                                 await FileSystemLegacy.copyAsync({ from: vt.uri, to: thumbDest });
                                 try { await FileSystemLegacy.deleteAsync(vt.uri, { idempotent: true }); } catch (e) { }
                                 savedThumbUri = thumbDest;
+                                savedThumbVersion = THUMB_VERSION;
                             }
                         }
                     } else {
-                        const manipulated = await ImageManipulator.manipulateAsync(
-                            tempDecUri,
-                            [{ resize: { width: 360 } }],
-                            { compress: 0.72, format: ImageManipulator.SaveFormat.JPEG }
-                        );
-                        if (manipulated && manipulated.uri) {
-                            await FileSystemLegacy.copyAsync({ from: manipulated.uri, to: thumbDest });
-                            try { await FileSystemLegacy.deleteAsync(manipulated.uri, { idempotent: true }); } catch (e) { }
-                            savedThumbUri = thumbDest;
-                        }
+                        savedThumbUri = await generateCrispThumbFile(tempDecUri, mediaId);
+                        if (savedThumbUri) savedThumbVersion = THUMB_VERSION;
                     }
                 } catch (encThumbErr) {
                     // Non-fatal fallback
@@ -773,6 +1054,7 @@ export const LocalVaultService = {
 
             const driveId = extraMeta.driveFileId || null;
             const pendingBackup = extraMeta.pendingBackup !== undefined ? Boolean(extraMeta.pendingBackup) : !driveId;
+            const backupStatus = driveId ? 'backed_up' : (pendingBackup ? 'pending_backup' : 'backed_up');
             const cleanTitle = (originalFilename || safeName).replace(/\.[^.]+$/, '');
             const resolvedMime = mimeType || (isVideo ? 'video/mp4' : 'image/jpeg');
 
@@ -789,6 +1071,7 @@ export const LocalVaultService = {
                 created_at: (extraMeta.itemData && extraMeta.itemData.created_at) || new Date().toISOString(),
                 is_favorite: Boolean(extraMeta.itemData && extraMeta.itemData.is_favorite),
                 pending_backup: pendingBackup,
+                backup_status: backupStatus,
                 is_local_only: !driveId,
                 ...(extraMeta.itemData || {}),
             };
@@ -798,6 +1081,7 @@ export const LocalVaultService = {
                 driveFileId: driveId,
                 localUri: finalTargetUri,
                 localThumbUri: savedThumbUri,
+                thumbVersion: savedThumbVersion,
                 filename: originalFilename || safeName,
                 albumName: catalogItem.album_name,
                 size: sourceInfo.size || 0,
@@ -805,6 +1089,13 @@ export const LocalVaultService = {
                 cachedAt: Date.now(),
                 isEncrypted: isEncrypted,
                 pendingBackup: pendingBackup,
+                backupStatus: backupStatus,
+                backupRetryCount: 0,
+                backupNextRetryAt: 0,
+                backupLastError: null,
+                resumableUploadUri: null,
+                resumableUploadName: null,
+                resumableUploadCreatedAt: 0,
                 itemData: catalogItem,
             };
 
@@ -830,19 +1121,56 @@ export const LocalVaultService = {
 
     /**
      * Get all unique local vault entries that are encrypted locally and waiting to be backed up to Google Drive.
+     * Respects exponential backoff unless includeBackoff=true (e.g. manual user sync).
      */
-    async getPendingBackupEntries() {
+    async getPendingBackupEntries(options = {}) {
+        const { includeBackoff = false } = options;
         await this.init();
+        const now = Date.now();
         const seen = new Set();
         const pending = [];
         for (const entry of localFilesMap.values()) {
-            if (!entry || !entry.localUri) continue;
-            if (entry.pendingBackup && !entry.driveFileId && !seen.has(entry.localUri)) {
-                seen.add(entry.localUri);
+            if (!entry || !entry.localUri || seen.has(entry.localUri)) continue;
+            seen.add(entry.localUri);
+            const status = resolveBackupStatus(entry);
+            if (!entry.driveFileId && status !== 'backed_up') {
+                if (!includeBackoff && entry.backupNextRetryAt && entry.backupNextRetryAt > now) {
+                    continue;
+                }
                 pending.push(entry);
             }
         }
+        // Oldest queued first so backups finish in FIFO order
+        pending.sort((a, b) => (a.cachedAt || 0) - (b.cachedAt || 0));
         return pending;
+    },
+
+    /**
+     * Update backup state machine fields (status, retry backoff, resumable upload URI) for a local vault item.
+     */
+    async updateBackupState(localMediaId, patch = {}) {
+        if (!localMediaId) return;
+        await this.init();
+        const key = String(localMediaId);
+        const entry = localFilesMap.get(key) || this._resolveEntry(key);
+        if (!entry) return;
+
+        const updatedEntry = {
+            ...entry,
+            ...patch,
+            itemData: {
+                ...(entry.itemData || {}),
+                ...(patch.backupStatus ? { backup_status: patch.backupStatus, pending_backup: patch.backupStatus !== 'backed_up' } : {}),
+                ...(patch.backupLastError !== undefined ? { backup_error: patch.backupLastError } : {}),
+            },
+        };
+
+        localFilesMap.set(String(entry.mediaId || key), updatedEntry);
+        if (updatedEntry.driveFileId) {
+            localFilesMap.set(String(updatedEntry.driveFileId), updatedEntry);
+        }
+
+        await this._persistIndex();
     },
 
     /**
@@ -869,16 +1197,18 @@ export const LocalVaultService = {
         if (!localMediaId || !driveFileId) return;
         await this.init();
         const key = String(localMediaId);
-        const entry = localFilesMap.get(key);
+        const entry = localFilesMap.get(key) || this._resolveEntry(key);
         if (!entry) return;
 
         const updatedItemData = {
             ...(entry.itemData || {}),
             id: String(driveFileId),
-            local_media_id: key,
+            local_media_id: String(entry.mediaId || key),
             drive_file_id: String(driveFileId),
             thumb_drive_id: thumbDriveId || (entry.itemData && entry.itemData.thumb_drive_id) || null,
             pending_backup: false,
+            backup_status: 'backed_up',
+            backup_error: null,
             is_local_only: false,
         };
 
@@ -886,10 +1216,17 @@ export const LocalVaultService = {
             ...entry,
             driveFileId: String(driveFileId),
             pendingBackup: false,
+            backupStatus: 'backed_up',
+            backupRetryCount: 0,
+            backupNextRetryAt: 0,
+            backupLastError: null,
+            resumableUploadUri: null,
+            resumableUploadName: null,
+            resumableUploadCreatedAt: 0,
             itemData: updatedItemData,
         };
 
-        localFilesMap.set(key, updatedEntry);
+        localFilesMap.set(String(entry.mediaId || key), updatedEntry);
         localFilesMap.set(String(driveFileId), updatedEntry);
 
         await this._persistIndex();
@@ -944,7 +1281,7 @@ export const LocalVaultService = {
                                 try {
                                     const VideoThumbnails = require('expo-video-thumbnails');
                                     if (VideoThumbnails?.getThumbnailAsync) {
-                                        const th = await VideoThumbnails.getThumbnailAsync(tempPath, { time: 500, quality: 0.75 });
+                                        const th = await VideoThumbnails.getThumbnailAsync(tempPath, { time: 500, quality: THUMB_JPEG_QUALITY });
                                         if (th?.uri) tempThumbPath = th.uri;
                                     }
                                 } catch (vtErr) { }
@@ -1108,8 +1445,11 @@ export const LocalVaultService = {
         await this.init();
         let totalBytes = 0;
         let count = 0;
+        const seenUris = new Set();
 
         localFilesMap.forEach((entry) => {
+            if (!entry || !entry.localUri || seenUris.has(entry.localUri)) return;
+            seenUris.add(entry.localUri);
             totalBytes += entry.size || 0;
             count++;
         });

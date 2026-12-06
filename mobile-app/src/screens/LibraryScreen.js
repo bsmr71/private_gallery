@@ -244,7 +244,7 @@ export default function LibraryScreen({ route, navigation }) {
                 if (!gToken) {
                     gToken = await GoogleDriveDirectService.syncCredentialsFromServer(true);
                 }
-            } catch (e) {}
+            } catch (e) { }
             setIsOfflineMode(!gToken);
 
             if (gToken) {
@@ -389,7 +389,7 @@ export default function LibraryScreen({ route, navigation }) {
                 if (isMounted && cachedStats) {
                     setStats((prev) => prev || cachedStats);
                 }
-            } catch (e) {}
+            } catch (e) { }
 
             // 2. Silently refresh from network in background (isRefresh=true prevents loading spinner!)
             if (isMounted) {
@@ -412,7 +412,7 @@ export default function LibraryScreen({ route, navigation }) {
                         return newLocals.length > 0 ? [...newLocals, ...prev] : prev;
                     });
                 }
-            }).catch(() => {});
+            }).catch(() => { });
         });
         const unsubAutoSync = LocalVaultService.subscribeAutoSync((status) => {
             setOfflineAutoSync(status);
@@ -1006,12 +1006,40 @@ export default function LibraryScreen({ route, navigation }) {
 
                                 {isSelected && <View style={styles.selectedOverlay} />}
 
-                                {/* Cloud indicator for items not yet stored in local vault */}
-                                {!LocalVaultService.hasLocalMedia(item) && !isSelectMode && (
-                                    <View style={styles.cloudBadge}>
-                                        <SFSymbol name="icloud" size={11} color="rgba(255, 255, 255, 0.85)" />
-                                    </View>
-                                )}
+                                {/* Per-Item Encryption & Google Drive Backup Status Badge */}
+                                {!isSelectMode && (() => {
+                                    const hasLocal = LocalVaultService.hasLocalMedia(item);
+                                    if (!hasLocal) {
+                                        return (
+                                            <View style={styles.cloudBadge}>
+                                                <SFSymbol name="cloud.arrow.down" size={11} color="#64D2FF" />
+                                            </View>
+                                        );
+                                    }
+                                    const isPendingBackup = Boolean(
+                                        item.pending_backup ||
+                                        item.backup_status === 'pending_backup' ||
+                                        item.backup_status === 'backing_up' ||
+                                        item.backup_status === 'backup_retry' ||
+                                        !item.drive_file_id
+                                    );
+                                    if (isPendingBackup) {
+                                        return (
+                                            <View style={styles.pendingBackupBadge}>
+                                                <SFSymbol
+                                                    name={item.backup_status === 'backing_up' ? 'cloud.arrow.up' : 'lock.fill'}
+                                                    size={10}
+                                                    color="#FF9F0A"
+                                                />
+                                            </View>
+                                        );
+                                    }
+                                    return (
+                                        <View style={styles.backedUpBadge}>
+                                            <SFSymbol name="cloud.checkmark" size={10} color="#30D158" />
+                                        </View>
+                                    );
+                                })()}
 
                                 {item.type === 'video' && (
                                     <View style={styles.videoBadge}>
@@ -1056,8 +1084,8 @@ export default function LibraryScreen({ route, navigation }) {
                                 {isOfflineMode
                                     ? `⚡ Mode Offline • ${displayedItems.length} Foto & Video di HP`
                                     : stats
-                                    ? `${stats.images || 0} Foto, ${stats.videos || 0} Video`
-                                    : `${displayedItems.length} Berkas`}
+                                        ? `${stats.images || 0} Foto, ${stats.videos || 0} Video`
+                                        : `${displayedItems.length} Berkas`}
                             </Text>
 
                             {/* Sync Status Line & Mini Progress in Gallery Footer */}
@@ -1083,27 +1111,44 @@ export default function LibraryScreen({ route, navigation }) {
                                 {syncState.isSyncing ? (
                                     <View style={{ alignItems: 'center', width: '85%' }}>
                                         <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 6 }}>
-                                            <ActivityIndicator size="small" color="#0A84FF" style={{ marginRight: 6 }} />
+                                            <ActivityIndicator size="small" color={syncState.phase === 'local_encrypt' ? '#30D158' : '#0A84FF'} style={{ marginRight: 6 }} />
                                             <Text style={styles.appleFooterSyncText}>
-                                                Menyinkronkan dengan Cloud ({syncState.current}/{syncState.total}) • {syncState.percentage}%
+                                                {syncState.phase === 'local_encrypt'
+                                                    ? `Mengenkripsi Lokal (${syncState.current}/${syncState.total}) • ${syncState.percentage}%`
+                                                    : syncState.phase === 'cloud_pull'
+                                                        ? `Mengunduh dari Drive (${syncState.current}/${syncState.total}) • ${syncState.percentage}%`
+                                                        : `Backup ke Google Drive (${syncState.current}/${syncState.total}) • ${syncState.percentage}%`}
                                             </Text>
                                         </View>
                                         <View style={styles.appleFooterMiniTrack}>
-                                            <View style={[styles.appleFooterMiniFill, { width: `${Math.max(3, syncState.percentage || 0)}%` }]} />
+                                            <View style={[
+                                                styles.appleFooterMiniFill,
+                                                {
+                                                    width: `${Math.max(3, syncState.percentage || 0)}%`,
+                                                    backgroundColor: syncState.phase === 'local_encrypt' ? '#30D158' : '#0A84FF',
+                                                },
+                                            ]} />
                                         </View>
                                     </View>
                                 ) : syncState.isPaused ? (
                                     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                                         <SFSymbol name="exclamationmark.triangle.fill" size={13} color="#FF9F0A" style={{ marginRight: 6 }} />
                                         <Text style={[styles.appleFooterSyncText, { color: '#FF9F0A' }]}>
-                                            Sinkronisasi dijeda • Ketuk untuk memeriksa
+                                            Backup dijeda (Menunggu koneksi) • Ketuk untuk memeriksa
+                                        </Text>
+                                    </View>
+                                ) : LocalVaultService.getPendingBackupCount() > 0 ? (
+                                    <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                                        <SFSymbol name="lock.fill" size={13} color="#FF9F0A" style={{ marginRight: 6 }} />
+                                        <Text style={[styles.appleFooterSyncText, { color: '#FF9F0A' }]}>
+                                            {LocalVaultService.getPendingBackupCount()} berkas terenkripsi di HP • Menunggu Backup Drive
                                         </Text>
                                     </View>
                                 ) : (
                                     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                                         <SFSymbol name="checkmark.cloud.fill" size={14} color="#30D158" style={{ marginRight: 6 }} />
                                         <Text style={styles.appleFooterSyncText}>
-                                            Diperbarui Baru Saja • Tersimpan Aman di Cloud
+                                            Brankas Lokal Terenkripsi • Terbackup di Google Drive
                                         </Text>
                                     </View>
                                 )}
@@ -1285,12 +1330,16 @@ export default function LibraryScreen({ route, navigation }) {
                                         {syncState.isPaused
                                             ? 'Sinkronisasi Dijeda'
                                             : !syncState.isSyncing
-                                            ? (syncState.failCount > 0 && syncState.successCount === 0
-                                                ? `Gagal mengunggah ${syncState.failCount} berkas`
-                                                : syncState.failCount > 0
-                                                ? `${syncState.successCount || 0} sukses, ${syncState.failCount} gagal`
-                                                : `${syncState.successCount} berkas berhasil tersimpan`)
-                                            : `Menyinkronkan ke Cloud (${syncState.current}/${syncState.total})`}
+                                                ? (syncState.failCount > 0 && syncState.successCount === 0
+                                                    ? `Gagal mengunggah ${syncState.failCount} berkas`
+                                                    : syncState.failCount > 0
+                                                        ? `${syncState.successCount || 0} sukses, ${syncState.failCount} gagal`
+                                                        : `${syncState.successCount} berkas berhasil tersimpan`)
+                                                : syncState.phase === 'local_encrypt'
+                                                    ? `Enkripsi Lokal (${syncState.current}/${syncState.total})`
+                                                    : syncState.phase === 'cloud_pull'
+                                                        ? `Mengunduh dari Drive (${syncState.current}/${syncState.total})`
+                                                        : `Backup ke Drive (${syncState.current}/${syncState.total})`}
                                     </Text>
                                     <Text style={[
                                         styles.homeSyncPercentText,
@@ -1319,10 +1368,10 @@ export default function LibraryScreen({ route, navigation }) {
                                                 backgroundColor: syncState.isPaused
                                                     ? '#FF9F0A'
                                                     : (!syncState.isSyncing && syncState.failCount > 0 && syncState.successCount === 0)
-                                                    ? '#FF453A'
-                                                    : (!syncState.isSyncing && syncState.successCount > 0)
-                                                    ? '#30D158'
-                                                    : '#0A84FF',
+                                                        ? '#FF453A'
+                                                        : (!syncState.isSyncing && syncState.successCount > 0)
+                                                            ? '#30D158'
+                                                            : '#0A84FF',
                                             },
                                         ]}
                                     />
@@ -1641,7 +1690,27 @@ const styles = StyleSheet.create({
         position: 'absolute',
         top: 5,
         left: 5,
-        backgroundColor: 'rgba(0, 0, 0, 0.5)',
+        backgroundColor: 'rgba(0, 0, 0, 0.56)',
+        borderRadius: 6,
+        paddingHorizontal: 4,
+        paddingVertical: 2,
+    },
+    pendingBackupBadge: {
+        position: 'absolute',
+        top: 5,
+        left: 5,
+        backgroundColor: 'rgba(28, 22, 8, 0.78)',
+        borderRadius: 6,
+        paddingHorizontal: 4,
+        paddingVertical: 2,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: 'rgba(255, 159, 10, 0.55)',
+    },
+    backedUpBadge: {
+        position: 'absolute',
+        top: 5,
+        left: 5,
+        backgroundColor: 'rgba(0, 0, 0, 0.44)',
         borderRadius: 6,
         paddingHorizontal: 4,
         paddingVertical: 2,

@@ -24,13 +24,29 @@ export default function SecureImage({
     const [decryptedLocalUri, setDecryptedLocalUri] = useState(null);
     const [vaultTick, setVaultTick] = useState(0);
 
+    const mediaKey = mediaId
+        ? (typeof mediaId === 'object'
+            ? String(mediaId.id || mediaId.drive_file_id || mediaId.local_media_id || '')
+            : String(mediaId))
+        : '';
+
     // Check synchronous local file in private vault for 0ms instant loading
+    const localThumbSyncUri = (mediaId && !useCloudFallback)
+        ? LocalVaultService.getLocalThumbUri(mediaId)
+        : null;
+    const localFullSyncUri = (mediaId && !useCloudFallback)
+        ? LocalVaultService.getLocalUri(mediaId)
+        : null;
+
     let syncLocalUri = null;
     if (mediaId && !useCloudFallback) {
         if (preferFullResolution) {
-            syncLocalUri = LocalVaultService.getLocalUri(mediaId) || LocalVaultService.getLocalThumbUri(mediaId);
+            // ZERO-BLUR RULE: In full-screen viewer, NEVER settle for a grid thumbnail as syncLocalUri.
+            // If the original file is encrypted (.enc), localFullSyncUri is null so hasEncryptedLocalVault
+            // triggers full-resolution decryption while localThumbSyncUri acts as an instant 0ms placeholder.
+            syncLocalUri = localFullSyncUri;
         } else {
-            syncLocalUri = LocalVaultService.getLocalThumbUri(mediaId) || LocalVaultService.getLocalUri(mediaId);
+            syncLocalUri = localThumbSyncUri || localFullSyncUri;
         }
     } else if (rawUri && rawUri.startsWith('file://') && !rawUri.endsWith('.enc') && !useCloudFallback) {
         syncLocalUri = rawUri;
@@ -40,31 +56,54 @@ export default function SecureImage({
         mediaId && !syncLocalUri && !useCloudFallback && LocalVaultService.hasLocalMedia(mediaId)
     );
 
-    // Auto-download encrypted Google Drive tiles as they scroll into view (so grid thumbnails load automatically!)
+    const needsThumbUpgrade = Boolean(
+        !preferFullResolution && mediaId && !useCloudFallback && LocalVaultService.needsThumbUpgrade(mediaId)
+    );
+
+    // Auto-download encrypted Google Drive tiles & watch for local vault arrival (grid + full-screen)
     useEffect(() => {
         if (syncLocalUri || decryptedLocalUri || hasEncryptedLocalVault) return;
         const isDriveItem = Boolean(mediaId && typeof mediaId === 'object' && mediaId.drive_file_id);
-        if (!isDriveItem || rawUri) return;
+        if (!isDriveItem) return;
 
-        LocalVaultService.queueVisibleAutoCache(mediaId);
+        if (!rawUri || preferFullResolution) {
+            LocalVaultService.queueVisibleAutoCache(mediaId);
+        }
+
         const unsub = LocalVaultService.subscribe(() => {
             if (LocalVaultService.hasLocalMedia(mediaId)) {
                 setVaultTick((t) => t + 1);
             }
         });
         return () => unsub && unsub();
-    }, [mediaId, syncLocalUri, decryptedLocalUri, hasEncryptedLocalVault, rawUri, vaultTick]);
+    }, [mediaKey, syncLocalUri, decryptedLocalUri, hasEncryptedLocalVault, rawUri, preferFullResolution, vaultTick]);
 
-    // Reset fallback state when source or mediaId changes
+    // Auto-upgrade legacy 360px thumbnails to crisp 720px HD in background without flicker
+    useEffect(() => {
+        if (!needsThumbUpgrade) return;
+
+        const currentThumb = localThumbSyncUri;
+        LocalVaultService.queueThumbUpgrade(mediaId);
+        const unsub = LocalVaultService.subscribe(() => {
+            const latestThumb = LocalVaultService.getLocalThumbUri(mediaId);
+            if (latestThumb && latestThumb !== currentThumb) {
+                setVaultTick((t) => t + 1);
+            }
+        });
+        return () => unsub && unsub();
+    }, [needsThumbUpgrade, mediaKey, localThumbSyncUri]);
+
+    // Reset fallback state only when the actual media identity or raw URI changes
     useEffect(() => {
         setUseCloudFallback(false);
         setUseThumbnailFallback(false);
         setDecryptedLocalUri(null);
         setLoading(!syncLocalUri);
-    }, [mediaId, rawUri]);
+    }, [mediaKey, rawUri, preferFullResolution]);
 
-    // If item exists in Local Vault as encrypted .enc without cached thumb yet,
-    // decrypt/build local thumbnail strictly from local disk (0 network requests!)
+    // If item exists in Local Vault as encrypted .enc:
+    // - preferFullResolution=true  -> decrypt 100% lossless full-resolution original from local .enc
+    // - preferFullResolution=false -> generate crisp 720px HD thumbnail from local .enc (0 network!)
     useEffect(() => {
         let isMounted = true;
         if (!hasEncryptedLocalVault) return;
@@ -87,7 +126,7 @@ export default function SecureImage({
 
         resolveEncryptedLocal();
         return () => { isMounted = false; };
-    }, [hasEncryptedLocalVault, mediaId, preferFullResolution]);
+    }, [hasEncryptedLocalVault, mediaKey, preferFullResolution, vaultTick]);
 
     useEffect(() => {
         if (!token) {
@@ -123,7 +162,9 @@ export default function SecureImage({
     }
 
     let resolvedPlaceholder = null;
-    if (placeholderSource) {
+    if (preferFullResolution && localThumbSyncUri) {
+        resolvedPlaceholder = localThumbSyncUri;
+    } else if (placeholderSource) {
         const phRaw = typeof placeholderSource === 'string' ? placeholderSource : placeholderSource?.uri;
         if (phRaw) {
             resolvedPlaceholder = MediaUrlHelper.resolve(phRaw, token);

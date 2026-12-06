@@ -18,7 +18,24 @@ const GDRIVE_KEYS = {
 };
 
 const DEFAULT_FOLDER_NAME = 'MediaGalleryEncrypted';
+const RESUMABLE_CHUNK_THRESHOLD = 5 * 1024 * 1024; // 5 MB: switch to true resumable chunked uploads
+const RESUMABLE_CHUNK_SIZE = 2 * 1024 * 1024; // 2 MiB (exact multiple of 256 KiB required by Google Drive API)
 let _lastDiagnostic = 'Belum diperiksa';
+
+function upgradeDriveThumbnailUrl(url) {
+    if (!url || typeof url !== 'string') return null;
+    if (/=s\d+/.test(url)) return url.replace(/=s\d+/, '=s1024');
+    if (/=w\d+-h\d+/.test(url)) return url.replace(/=w\d+-h\d+/, '=s1024');
+    return url;
+}
+
+function parseResumeRangeOffset(rangeHeader) {
+    if (!rangeHeader || typeof rangeHeader !== 'string') return 0;
+    const match = rangeHeader.match(/bytes=\d+-(\d+)/i);
+    if (!match) return 0;
+    const lastByte = parseInt(match[1], 10);
+    return Number.isFinite(lastByte) && lastByte >= 0 ? lastByte + 1 : 0;
+}
 
 export const GoogleDriveDirectService = {
     getLastDiagnostic() {
@@ -439,89 +456,230 @@ export const GoogleDriveDirectService = {
     },
 
     /**
-     * Direct Resumable Upload of large encrypted file (.enc) directly from phone storage to Google Drive.
+     * Direct Resumable Upload of encrypted file (.enc) directly from phone storage to Google Drive.
+     * Supports true byte-offset resumable uploads for large files (> 5 MB) so interrupted video backups
+     * resume from the exact last byte instead of restarting at 0%!
      * Bypasses the server completely! Fully supports Shared Folders.
      */
-    async uploadEncryptedFile(localEncryptedUri, remoteFileName, onProgress = null, targetFolderId = null) {
-        const token = await this.getValidAccessToken();
+    async uploadEncryptedFile(localEncryptedUri, remoteFileName, onProgress = null, targetFolderId = null, options = {}) {
+        const {
+            existingUploadUrl = null,
+            onSessionCreated = null,
+            isAbortedCheck = null,
+        } = options || {};
+
+        let token = await this.getValidAccessToken();
         if (!token) throw new Error('Google Drive belum terhubung di aplikasi');
 
         const folderId = targetFolderId || await this.ensureVaultFolder(token);
         const fileInfo = await FileSystemLegacy.getInfoAsync(localEncryptedUri);
         if (!fileInfo.exists) throw new Error('File lokal tidak ditemukan: ' + localEncryptedUri);
 
-        const fileSize = fileInfo.size;
+        const fileSize = fileInfo.size || 0;
+        if (fileSize <= 0) throw new Error('Ukuran file lokal kosong (0 byte): ' + localEncryptedUri);
 
-        // Step 1: Initiate Resumable Session with Google Drive (supportsAllDrives=true for Shared Folders)
-        const initRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true', {
-            method: 'POST',
-            headers: {
-                Authorization: `Bearer ${token}`,
-                'Content-Type': 'application/json; charset=UTF-8',
-                'X-Upload-Content-Type': 'application/octet-stream',
-                'X-Upload-Content-Length': String(fileSize),
-            },
-            body: JSON.stringify({
-                name: remoteFileName,
-                parents: folderId ? [folderId] : [],
-            }),
-        });
+        let uploadUrl = null;
+        let startOffset = 0;
 
-        if (!initRes.ok) {
+        // Step 1A: If a prior resumable upload session exists for a large file, probe its exact uploaded byte offset
+        if (existingUploadUrl && fileSize > RESUMABLE_CHUNK_THRESHOLD) {
+            try {
+                const probeRes = await fetch(existingUploadUrl, {
+                    method: 'PUT',
+                    headers: {
+                        'Content-Length': '0',
+                        'Content-Range': `bytes */${fileSize}`,
+                    },
+                });
+
+                if (probeRes.status === 200 || probeRes.status === 201) {
+                    const doneData = await probeRes.json();
+                    if (doneData && doneData.id) {
+                        onProgress && onProgress(100);
+                        return doneData.id;
+                    }
+                } else if (probeRes.status === 308) {
+                    uploadUrl = existingUploadUrl;
+                    const rangeHdr = probeRes.headers.get('range') || probeRes.headers.get('Range');
+                    startOffset = parseResumeRangeOffset(rangeHdr);
+                    if (startOffset >= fileSize) startOffset = 0;
+                    console.log(`[GoogleDriveDirect] Resuming upload for ${remoteFileName} at byte ${startOffset}/${fileSize}`);
+                }
+            } catch (probeErr) {
+                console.warn('[GoogleDriveDirect] Resumable session probe warning, starting fresh session:', probeErr?.message || probeErr);
+            }
+        }
+
+        // Step 1B: Initiate a new Resumable Session if none was resumed
+        if (!uploadUrl) {
+            const initSession = async (authToken) => {
+                return await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true', {
+                    method: 'POST',
+                    headers: {
+                        Authorization: `Bearer ${authToken}`,
+                        'Content-Type': 'application/json; charset=UTF-8',
+                        'X-Upload-Content-Type': 'application/octet-stream',
+                        'X-Upload-Content-Length': String(fileSize),
+                    },
+                    body: JSON.stringify({
+                        name: remoteFileName,
+                        parents: folderId ? [folderId] : [],
+                    }),
+                });
+            };
+
+            let initRes = await initSession(token);
             if (initRes.status === 401) {
                 const refreshed = await this.refreshAccessTokenDirectly();
                 if (refreshed) {
-                    return await this.uploadEncryptedFile(localEncryptedUri, remoteFileName, onProgress, targetFolderId);
+                    token = refreshed;
+                    initRes = await initSession(token);
                 }
             }
-            const errText = await initRes.text();
-            throw new Error(`Gagal inisialisasi upload ke Google (${initRes.status}): ${errText}`);
+
+            if (!initRes.ok) {
+                const errText = await initRes.text().catch(() => '');
+                throw new Error(`Gagal inisialisasi upload ke Google (${initRes.status}): ${errText}`);
+            }
+
+            uploadUrl = initRes.headers.get('location') || initRes.headers.get('Location');
+            if (!uploadUrl) {
+                throw new Error('Google Drive tidak mengembalikan URL upload resumable');
+            }
+
+            if (fileSize > RESUMABLE_CHUNK_THRESHOLD && onSessionCreated) {
+                try {
+                    await onSessionCreated(uploadUrl);
+                } catch (cbErr) { }
+            }
         }
 
-        const uploadUrl = initRes.headers.get('location') || initRes.headers.get('Location');
-        if (!uploadUrl) {
-            throw new Error('Google Drive tidak mengembalikan URL upload resumable');
-        }
-
-        // Step 2: Upload file stream directly to Google's resumable URL
-        let uploadResult;
-        if (onProgress && FileSystemLegacy.createUploadTask) {
-            const task = FileSystemLegacy.createUploadTask(
-                uploadUrl,
-                localEncryptedUri,
-                {
+        // Step 2A: Fast single-shot upload for normal photos / files <= 5 MB
+        if (fileSize <= RESUMABLE_CHUNK_THRESHOLD && startOffset === 0) {
+            let uploadResult;
+            if (onProgress && FileSystemLegacy.createUploadTask) {
+                const task = FileSystemLegacy.createUploadTask(
+                    uploadUrl,
+                    localEncryptedUri,
+                    {
+                        httpMethod: 'PUT',
+                        uploadType: FileSystemLegacy.FileSystemUploadType.BINARY_CONTENT,
+                        headers: {
+                            'Content-Length': String(fileSize),
+                            'Content-Type': 'application/octet-stream',
+                        },
+                    },
+                    (progressData) => {
+                        if (progressData.totalBytesExpectedToSend > 0) {
+                            const pct = Math.round((progressData.totalBytesSent / progressData.totalBytesExpectedToSend) * 100);
+                            onProgress(pct);
+                        }
+                    }
+                );
+                uploadResult = await task.uploadAsync();
+            } else {
+                uploadResult = await FileSystemLegacy.uploadAsync(uploadUrl, localEncryptedUri, {
                     httpMethod: 'PUT',
                     uploadType: FileSystemLegacy.FileSystemUploadType.BINARY_CONTENT,
                     headers: {
                         'Content-Length': String(fileSize),
                         'Content-Type': 'application/octet-stream',
                     },
-                },
-                (progressData) => {
-                    if (progressData.totalBytesExpectedToSend > 0) {
-                        const pct = Math.round((progressData.totalBytesSent / progressData.totalBytesExpectedToSend) * 100);
-                        onProgress(pct);
+                });
+            }
+
+            if (uploadResult.status !== 200 && uploadResult.status !== 201) {
+                throw new Error(`Upload ke Google Drive gagal dengan status ${uploadResult.status}: ${uploadResult.body}`);
+            }
+
+            const parsed = JSON.parse(uploadResult.body);
+            return parsed.id;
+        }
+
+        // Step 2B: True Resumable Chunked Upload (2 MiB chunks) for large videos/files > 5 MB
+        let offset = startOffset;
+        if (offset > 0 && onProgress) {
+            onProgress(Math.min(99, Math.round((offset / fileSize) * 100)));
+        }
+
+        const tempChunkUri = `${FileSystemLegacy.cacheDirectory}gd_chunk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.bin`;
+        try {
+            while (offset < fileSize) {
+                if (isAbortedCheck && isAbortedCheck()) {
+                    throw new Error('UPLOAD_ABORTED');
+                }
+
+                const chunkLen = Math.min(RESUMABLE_CHUNK_SIZE, fileSize - offset);
+                const rangeEnd = offset + chunkLen - 1;
+
+                const base64Slice = await FileSystemLegacy.readAsStringAsync(localEncryptedUri, {
+                    encoding: 'base64',
+                    position: offset,
+                    length: chunkLen,
+                });
+                await FileSystemLegacy.writeAsStringAsync(tempChunkUri, base64Slice, {
+                    encoding: 'base64',
+                });
+
+                let chunkRes = null;
+                let attempt = 0;
+                const maxChunkRetries = 2;
+
+                while (attempt <= maxChunkRetries) {
+                    if (isAbortedCheck && isAbortedCheck()) {
+                        throw new Error('UPLOAD_ABORTED');
+                    }
+
+                    chunkRes = await FileSystemLegacy.uploadAsync(uploadUrl, tempChunkUri, {
+                        httpMethod: 'PUT',
+                        uploadType: FileSystemLegacy.FileSystemUploadType.BINARY_CONTENT,
+                        headers: {
+                            'Content-Type': 'application/octet-stream',
+                            'Content-Length': String(chunkLen),
+                            'Content-Range': `bytes ${offset}-${rangeEnd}/${fileSize}`,
+                        },
+                    });
+
+                    if (chunkRes.status === 200 || chunkRes.status === 201 || chunkRes.status === 308) {
+                        break;
+                    }
+
+                    if (chunkRes.status === 404 || chunkRes.status === 410) {
+                        const expiredErr = new Error(`SESSION_EXPIRED (${chunkRes.status})`);
+                        expiredErr.code = 'SESSION_EXPIRED';
+                        throw expiredErr;
+                    }
+
+                    if (chunkRes.status >= 500 && chunkRes.status < 600 && attempt < maxChunkRetries) {
+                        attempt++;
+                        await new Promise((r) => setTimeout(r, attempt * 1500));
+                        continue;
+                    }
+
+                    throw new Error(`Upload chunk ke Google Drive gagal (${chunkRes.status}): ${chunkRes.body || ''}`);
+                }
+
+                if (chunkRes.status === 200 || chunkRes.status === 201) {
+                    onProgress && onProgress(100);
+                    const parsed = JSON.parse(chunkRes.body);
+                    return parsed.id;
+                }
+
+                if (chunkRes.status === 308) {
+                    const hdrs = chunkRes.headers || {};
+                    const rangeHdr = hdrs.range || hdrs.Range || null;
+                    const serverNextOffset = parseResumeRangeOffset(rangeHdr);
+                    offset = serverNextOffset > offset ? serverNextOffset : (rangeEnd + 1);
+                    if (onProgress) {
+                        onProgress(Math.min(99, Math.round((offset / fileSize) * 100)));
                     }
                 }
-            );
-            uploadResult = await task.uploadAsync();
-        } else {
-            uploadResult = await FileSystemLegacy.uploadAsync(uploadUrl, localEncryptedUri, {
-                httpMethod: 'PUT',
-                uploadType: FileSystemLegacy.FileSystemUploadType.BINARY_CONTENT,
-                headers: {
-                    'Content-Length': String(fileSize),
-                    'Content-Type': 'application/octet-stream',
-                },
-            });
+            }
+        } finally {
+            try { await FileSystemLegacy.deleteAsync(tempChunkUri, { idempotent: true }); } catch (e) { }
         }
 
-        if (uploadResult.status !== 200 && uploadResult.status !== 201) {
-            throw new Error(`Upload ke Google Drive gagal dengan status ${uploadResult.status}: ${uploadResult.body}`);
-        }
-
-        const parsed = JSON.parse(uploadResult.body);
-        return parsed.id;
+        throw new Error('Upload resumable selesai tanpa ID berkas dari Google Drive');
     },
 
     /**
@@ -605,7 +763,7 @@ export const GoogleDriveDirectService = {
                             size: Number(f.size || 0),
                             mimeType: f.mimeType || 'application/octet-stream',
                             createdTime: f.createdTime || new Date().toISOString(),
-                            thumbnailLink: f.thumbnailLink || null,
+                            thumbnailLink: upgradeDriveThumbnailUrl(f.thumbnailLink),
                             folderId: curr.id,
                             folderName: curr.folderName,
                             folderPath: curr.folderPath,
@@ -671,7 +829,7 @@ export const GoogleDriveDirectService = {
                     ? f.mimeType
                     : (isVideo ? 'video/mp4' : 'image/jpeg'),
                 size: f.size || 0,
-                thumbnail_url: (pairedThumb && pairedThumb.thumbnailLink) || f.thumbnailLink || null,
+                thumbnail_url: upgradeDriveThumbnailUrl((pairedThumb && pairedThumb.thumbnailLink) || f.thumbnailLink || null),
                 stream_url: null,
                 download_url: null,
                 is_encrypted: isEnc,
@@ -744,7 +902,15 @@ export const GoogleDriveDirectService = {
      * 100% server-less: uploads media (encrypted .enc if available) and .meta manifest directly to Google Drive,
      * stores in local vault for instant offline playback, and notifies server if online.
      */
-    async directUploadMediaItem(fileAsset, { albumName = null, onProgress = null, skipLocalSave = false } = {}) {
+    async directUploadMediaItem(fileAsset, {
+        albumName = null,
+        onProgress = null,
+        skipLocalSave = false,
+        existingUploadUrl = null,
+        remoteBaseName = null,
+        onSessionCreated = null,
+        isAbortedCheck = null,
+    } = {}) {
         const token = await this.getValidAccessToken();
         if (!token) {
             throw new Error('Google Drive belum terhubung. Silakan hubungkan akun Google Anda di pengaturan aplikasi.');
@@ -760,7 +926,7 @@ export const GoogleDriveDirectService = {
         const ext = isVideo ? 'mp4' : (fileAsset.isWebP ? 'webp' : 'jpg');
         const timestamp = Date.now();
         const randStr = Math.random().toString(36).substring(2, 8);
-        const baseName = `media_${timestamp}_${randStr}`;
+        const baseName = remoteBaseName || `media_${timestamp}_${randStr}`;
 
         // Use already-encrypted local file if provided (Local-First architecture)
         const isAlreadyEnc = Boolean(fileAsset.alreadyEncryptedUri);
@@ -771,7 +937,7 @@ export const GoogleDriveDirectService = {
         const rootFolderId = await this.ensureVaultFolder(token);
         const targetFolderId = albumName ? await this.ensureSubfolder(rootFolderId, albumName, token) : rootFolderId;
 
-        // 1. Upload main media file directly to Google Drive with progress
+        // 1. Upload main media file directly to Google Drive with resumable progress
         onProgress && onProgress(10);
         const driveFileId = await this.uploadEncryptedFile(
             uploadSourceUri,
@@ -781,7 +947,12 @@ export const GoogleDriveDirectService = {
                 const mappedPct = Math.round(10 + (pct * 0.75));
                 onProgress && onProgress(mappedPct);
             },
-            targetFolderId
+            targetFolderId,
+            {
+                existingUploadUrl,
+                onSessionCreated,
+                isAbortedCheck,
+            }
         );
 
         // 2. Upload thumbnail if available for videos

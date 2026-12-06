@@ -66,7 +66,7 @@ export default function VideoGridThumbnail({ item, style }) {
             try {
                 const result = await VideoThumbnails.getThumbnailAsync(localVideoFile, {
                     time: 1000,
-                    quality: 0.8,
+                    quality: 0.88,
                 });
 
                 if (result?.uri) {
@@ -101,10 +101,11 @@ export default function VideoGridThumbnail({ item, style }) {
         );
     }
 
-    // Server thumbnail fallback (instant static image request cached by expo-image)
+    // Cloud/Drive thumbnail fallback (never hits legacy gallery.bsmrlab.com API!)
     return (
         <SecureImage
-            source={item?.thumbnail_url || `/api/media/${item?.id}/thumbnail`}
+            source={item?.thumbnail_url || null}
+            mediaId={item}
             style={style}
             resizeMode="cover"
             showLoader={false}

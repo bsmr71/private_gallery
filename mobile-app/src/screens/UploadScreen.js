@@ -14,10 +14,13 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Path, Polyline, Line } from 'react-native-svg';
 import * as VideoThumbnails from 'expo-video-thumbnails';
+import * as FileSystemLegacy from 'expo-file-system/legacy';
 import { ApiService } from '../services/api';
 import { ChunkUploadService } from '../services/chunkUploadService';
 import { ImageWebpService } from '../services/imageWebpService';
 import { GoogleDriveDirectService } from '../services/googleDriveDirectService';
+import { LocalVaultService } from '../services/localVaultService';
+import { SyncService } from '../services/syncService';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
@@ -118,12 +121,22 @@ export default function UploadScreen({ navigation }) {
 
     const fetchAlbums = useCallback(async () => {
         try {
-            const res = await ApiService.getAlbums();
-            if (res && res.success) {
-                setAlbums(res.data || []);
-            }
+            const items = await LocalVaultService.getOfflineMediaCatalog();
+            const albumMap = new Map();
+            (items || []).forEach((it) => {
+                if (it.album_name) {
+                    const key = it.album_name.toLowerCase();
+                    if (!albumMap.has(key)) {
+                        albumMap.set(key, {
+                            id: it.album_id || `local_${key}`,
+                            name: it.album_name,
+                        });
+                    }
+                }
+            });
+            setAlbums(Array.from(albumMap.values()));
         } catch (e) {
-            console.warn('Failed to load albums:', e);
+            console.warn('Failed to load local albums:', e);
         }
     }, []);
 
@@ -165,21 +178,29 @@ export default function UploadScreen({ navigation }) {
                         try {
                             const thumb = await VideoThumbnails.getThumbnailAsync(asset.uri, {
                                 time: 500,
-                                quality: 0.85,
+                                quality: 0.88,
                             });
                             thumbnailUri = thumb?.uri || null;
                         } catch (vtErr) {}
+                    }
+                    let fileSize = asset.fileSize || 0;
+                    if (!fileSize && asset.uri) {
+                        try {
+                            const info = await FileSystemLegacy.getInfoAsync(asset.uri);
+                            if (info.exists) fileSize = info.size || 0;
+                        } catch (e) {}
                     }
                     convertedList.push({
                         id: `file_${Date.now()}_${i}`,
                         asset: {
                             ...asset,
+                            fileSize,
                             thumbnailUri,
                             isVideo: true,
                             isWebP: false,
                         },
                         name: asset.fileName || asset.filename || `video_${Date.now()}.mp4`,
-                        sizeText: ImageWebpService.formatFileSize(asset.fileSize),
+                        sizeText: ImageWebpService.formatFileSize(fileSize),
                         isWebP: false,
                         isVideo: true,
                         progress: 0,
@@ -187,21 +208,35 @@ export default function UploadScreen({ navigation }) {
                         errorMsg: null,
                     });
                 } else {
-                    setConvertingStatus(`Mengonversi ke WebP HD (${i + 1}/${total})...`);
-                    const webpAsset = await ImageWebpService.convertToWebpHD(asset, {
-                        maxDimension: 2560, // 2K HD boundary
-                        quality: 0.90,       // HD visually lossless
-                    });
+                    setConvertingStatus(`Menyiapkan foto asli (${i + 1}/${total})...`);
+                    let originalSize = asset.fileSize || 0;
+                    if (!originalSize && asset.uri) {
+                        try {
+                            const info = await FileSystemLegacy.getInfoAsync(asset.uri);
+                            if (info.exists) originalSize = info.size || 0;
+                        } catch (e) {}
+                    }
+                    const rawName = asset.fileName || asset.filename || asset.uri?.split('/').pop() || `photo_${Date.now()}_${i}.jpg`;
+                    const ext = rawName.includes('.') ? rawName.split('.').pop().toLowerCase() : 'jpg';
+                    const resolvedMime = asset.mimeType || (ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : ext === 'gif' ? 'image/gif' : 'image/jpeg');
 
                     convertedList.push({
                         id: `file_${Date.now()}_${i}`,
-                        asset: webpAsset,
-                        name: webpAsset.fileName,
-                        originalSize: webpAsset.originalSize,
-                        convertedSize: webpAsset.convertedSize,
-                        savingsPercent: webpAsset.savingsPercent,
-                        sizeText: `${ImageWebpService.formatFileSize(webpAsset.convertedSize || webpAsset.originalSize)}`,
-                        isWebP: Boolean(webpAsset.isWebP),
+                        asset: {
+                            ...asset,
+                            fileName: rawName,
+                            mimeType: resolvedMime,
+                            type: 'image',
+                            originalSize,
+                            fileSize: originalSize,
+                            isWebP: ext === 'webp',
+                            isVideo: false,
+                        },
+                        name: rawName,
+                        originalSize,
+                        sizeText: ImageWebpService.formatFileSize(originalSize),
+                        isWebP: false,
+                        isLossless: true,
                         isVideo: false,
                         progress: 0,
                         status: 'ready',
@@ -224,56 +259,111 @@ export default function UploadScreen({ navigation }) {
         setStagedFiles((prev) => prev.filter((item) => item.id !== fileId));
     };
 
-    // Upload process
+    // Local-First Encrypt + Google Drive Backup
     const handleStartUpload = async () => {
         if (stagedFiles.length === 0 || isUploading) return;
 
         setIsUploading(true);
         const total = stagedFiles.length;
-        let successCount = 0;
+        let encryptedCount = 0;
+        let backedUpCount = 0;
         let failCount = 0;
+
+        let gToken = null;
+        try {
+            gToken = await GoogleDriveDirectService.getValidAccessToken();
+        } catch (e) {}
 
         for (let i = 0; i < total; i++) {
             const currentItem = stagedFiles[i];
             if (currentItem.status === 'done') {
-                successCount++;
+                encryptedCount++;
                 continue;
             }
 
             setStagedFiles((prev) =>
                 prev.map((item, idx) =>
-                    idx === i ? { ...item, status: 'uploading', progress: 5 } : item
+                    idx === i ? { ...item, status: 'uploading', progress: 15 } : item
                 )
             );
 
             try {
                 const targetAlbum = selectedAlbumObj ? selectedAlbumObj.name : null;
                 const fileAsset = currentItem.asset;
+                const localMediaId = `local_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 
-                // 100% Direct to Google Drive from Mobile (bypasses server completely)
-                await GoogleDriveDirectService.directUploadMediaItem(fileAsset, {
-                    albumName: targetAlbum,
-                    onProgress: (percent) => {
-                        setStagedFiles((prev) =>
-                            prev.map((item, idx) =>
-                                idx === i ? { ...item, progress: percent } : item
-                            )
+                // Step 1: 100% Lossless Local-First Encryption (Works Offline & Online!)
+                const savedVaultUri = await LocalVaultService.saveSyncedAsset(
+                    localMediaId,
+                    fileAsset.uri,
+                    currentItem.name,
+                    fileAsset.mimeType || (currentItem.isVideo ? 'video/mp4' : 'image/jpeg'),
+                    {
+                        pendingBackup: true,
+                        albumName: targetAlbum,
+                        localThumbUri: fileAsset.thumbnailUri || null,
+                    }
+                );
+
+                if (!savedVaultUri) {
+                    throw new Error('Gagal mengenkripsi berkas ke brankas lokal');
+                }
+                encryptedCount++;
+
+                setStagedFiles((prev) =>
+                    prev.map((item, idx) =>
+                        idx === i ? { ...item, progress: gToken ? 35 : 100 } : item
+                    )
+                );
+
+                // Step 2: Immediate non-destructive Google Drive backup if online
+                if (gToken) {
+                    try {
+                        const isEncSaved = savedVaultUri.endsWith('.enc');
+                        const directRes = await GoogleDriveDirectService.directUploadMediaItem(
+                            {
+                                uri: savedVaultUri,
+                                alreadyEncryptedUri: isEncSaved ? savedVaultUri : null,
+                                fileName: currentItem.name,
+                                mimeType: fileAsset.mimeType || (currentItem.isVideo ? 'video/mp4' : 'image/jpeg'),
+                                type: currentItem.isVideo ? 'video' : 'image',
+                                fileSize: fileAsset.fileSize || fileAsset.originalSize || 0,
+                                thumbnailUri: LocalVaultService.getLocalThumbUri(localMediaId) || fileAsset.thumbnailUri || null,
+                            },
+                            {
+                                albumName: targetAlbum,
+                                skipLocalSave: true,
+                                onProgress: (percent) => {
+                                    const mapped = Math.round(35 + percent * 0.65);
+                                    setStagedFiles((prev) =>
+                                        prev.map((item, idx) =>
+                                            idx === i ? { ...item, progress: mapped } : item
+                                        )
+                                    );
+                                },
+                            }
                         );
-                    },
-                });
+                        if (directRes?.driveFileId) {
+                            await LocalVaultService.markBackedUp(localMediaId, directRes.driveFileId, directRes.thumbDriveId || null);
+                            backedUpCount++;
+                        }
+                    } catch (backupErr) {
+                        // Local encrypted copy is 100% safe; will auto-backup when network recovers
+                        console.warn(`[UploadScreen] Backup deferred for ${currentItem.name}:`, backupErr?.message || backupErr);
+                    }
+                }
 
                 setStagedFiles((prev) =>
                     prev.map((item, idx) =>
                         idx === i ? { ...item, status: 'done', progress: 100 } : item
                     )
                 );
-                successCount++;
             } catch (err) {
-                console.warn(`[UploadScreen] Error uploading ${currentItem.name}:`, err);
+                console.warn(`[UploadScreen] Error encrypting ${currentItem.name}:`, err);
                 setStagedFiles((prev) =>
                     prev.map((item, idx) =>
                         idx === i
-                            ? { ...item, status: 'error', errorMsg: err.message || 'Gagal mengunggah ke Google Drive' }
+                            ? { ...item, status: 'error', errorMsg: err.message || 'Gagal mengenkripsi berkas' }
                             : item
                     )
                 );
@@ -287,9 +377,14 @@ export default function UploadScreen({ navigation }) {
 
         if (failCount === 0) {
             const albumNameText = selectedAlbumObj ? ` ke album "${selectedAlbumObj.name}"` : '';
+            const pendingCount = encryptedCount - backedUpCount;
+            const statusMsg = pendingCount > 0
+                ? `${encryptedCount} berkas kualitas asli (100% lossless) berhasil dienkripsi ke brankas lokal HP${albumNameText}.\n\n${backedUpCount > 0 ? `☁️ ${backedUpCount} sudah terbackup ke Google Drive.\n` : ''}⏳ ${pendingCount} menunggu koneksi internet untuk otomatis terbackup ke Google Drive.`
+                : `${encryptedCount} berkas kualitas asli (100% lossless) berhasil dienkripsi di brankas lokal & terbackup ke Google Drive${albumNameText}!`;
+
             Alert.alert(
-                'Unggahan Berhasil',
-                `${successCount} berkas WebP HD berhasil diunggah langsung ke Google Drive${albumNameText}!`,
+                'Tersimpan Aman di Brankas 🔒',
+                statusMsg,
                 [
                     {
                         text: 'Lihat di Galeri',
@@ -299,7 +394,7 @@ export default function UploadScreen({ navigation }) {
                         },
                     },
                     {
-                        text: 'Unggah Lagi',
+                        text: 'Tambah Lagi',
                         onPress: () => {
                             setStagedFiles([]);
                         },
@@ -309,7 +404,7 @@ export default function UploadScreen({ navigation }) {
         } else {
             Alert.alert(
                 'Sebagian Gagal',
-                `${successCount} berhasil diunggah, ${failCount} berkas gagal.`
+                `${encryptedCount} berhasil diamankan, ${failCount} berkas gagal.`
             );
         }
     };
@@ -433,7 +528,7 @@ export default function UploadScreen({ navigation }) {
 
                         <View style={styles.webpBadge}>
                             <Text style={styles.webpBadgeText}>
-                                ✨ Otomatis diubah ke WebP Kualitas HD (Jernih & Hemat Memori)
+                                🔒 100% Kualitas Asli (Lossless) • Enkripsi Lokal AES-256 + Backup Drive
                             </Text>
                         </View>
                     </TouchableOpacity>
@@ -471,16 +566,16 @@ export default function UploadScreen({ navigation }) {
                                         </Text>
 
                                         <View style={styles.itemMetaRow}>
-                                            {item.isWebP && (
+                                            {!item.isVideo && (
                                                 <View style={styles.webpPill}>
                                                     <Text style={styles.webpPillText}>
-                                                        WebP HD {item.savingsPercent > 0 ? `(-${item.savingsPercent}%)` : ''}
+                                                        Asli 100%
                                                     </Text>
                                                 </View>
                                             )}
                                             {item.isVideo && (
                                                 <View style={styles.videoPill}>
-                                                    <Text style={styles.videoPillText}>Video</Text>
+                                                    <Text style={styles.videoPillText}>Video Asli</Text>
                                                 </View>
                                             )}
                                             <Text style={styles.sizeText}>{item.sizeText}</Text>

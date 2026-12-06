@@ -170,12 +170,16 @@ export default function SyncStatusBar({ onOpenSyncModal, hidePill = false }) {
                             <View style={styles.textBox}>
                                 <Text style={styles.pillTitle} numberOfLines={1}>
                                     {isPaused
-                                        ? (syncState.pauseReason || 'Jaringan terputus (dijeda)')
+                                        ? (syncState.pauseReason || 'Backup dijeda — menunggu koneksi')
                                         : isDone
                                             ? (hasFails
-                                                ? `${syncState.successCount || 0} sukses, ${syncState.failCount} gagal/terlewat`
-                                                : `${syncState.successCount} berkas tersinkronkan ke Cloud`)
-                                            : `${syncState.currentFilename || 'Menyinkronkan'} (${syncState.current}/${syncState.total})`}
+                                                ? `${syncState.successCount || 0} sukses, ${syncState.failCount} gagal/dijadwal ulang`
+                                                : `${syncState.successCount} berkas diamankan`)
+                                            : syncState.phase === 'local_encrypt'
+                                                ? `Enkripsi Lokal (${syncState.current}/${syncState.total})`
+                                                : syncState.phase === 'cloud_pull'
+                                                    ? `Unduh Drive (${syncState.current}/${syncState.total})`
+                                                    : `Backup Drive (${syncState.current}/${syncState.total})`}
                                 </Text>
                                 {!isDone && !isPaused && (
                                     <View style={styles.miniTrack}>
