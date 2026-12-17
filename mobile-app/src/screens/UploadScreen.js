@@ -316,9 +316,12 @@ export default function UploadScreen({ navigation }) {
                     )
                 );
 
-                // Step 2: Immediate non-destructive Google Drive backup if online
+                // Step 2: Immediate non-destructive Google Drive backup if online (mark backing_up so bg worker never double-uploads!)
                 if (gToken) {
+                    const savedEntry = LocalVaultService._resolveEntry(localMediaId);
+                    const effectiveId = savedEntry?.mediaId || localMediaId;
                     try {
+                        await LocalVaultService.updateBackupState(effectiveId, { backupStatus: 'backing_up' });
                         const isEncSaved = savedVaultUri.endsWith('.enc');
                         const directRes = await GoogleDriveDirectService.directUploadMediaItem(
                             {
@@ -328,7 +331,8 @@ export default function UploadScreen({ navigation }) {
                                 mimeType: fileAsset.mimeType || (currentItem.isVideo ? 'video/mp4' : 'image/jpeg'),
                                 type: currentItem.isVideo ? 'video' : 'image',
                                 fileSize: fileAsset.fileSize || fileAsset.originalSize || 0,
-                                thumbnailUri: LocalVaultService.getLocalThumbUri(localMediaId) || fileAsset.thumbnailUri || null,
+                                sha256: savedEntry?.sha256 || null,
+                                thumbnailUri: LocalVaultService.getLocalThumbUri(effectiveId) || fileAsset.thumbnailUri || null,
                             },
                             {
                                 albumName: targetAlbum,
@@ -344,11 +348,11 @@ export default function UploadScreen({ navigation }) {
                             }
                         );
                         if (directRes?.driveFileId) {
-                            await LocalVaultService.markBackedUp(localMediaId, directRes.driveFileId, directRes.thumbDriveId || null);
+                            await LocalVaultService.markBackedUp(effectiveId, directRes.driveFileId, directRes.thumbDriveId || null, directRes.metaDriveId || null);
                             backedUpCount++;
                         }
                     } catch (backupErr) {
-                        // Local encrypted copy is 100% safe; will auto-backup when network recovers
+                        await LocalVaultService.updateBackupState(effectiveId, { backupStatus: 'pending_backup' }).catch(() => {});
                         console.warn(`[UploadScreen] Backup deferred for ${currentItem.name}:`, backupErr?.message || backupErr);
                     }
                 }

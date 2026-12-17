@@ -207,6 +207,27 @@ export default function PhotoViewerModal({
         }
     }, [visible, initialIndex]);
 
+    // Keep currentIndex pinned to the same media item if items array refreshes during background backup
+    const activeItemIdRef = useRef(null);
+    useEffect(() => {
+        const cur = items && items[currentIndex];
+        if (cur) {
+            activeItemIdRef.current = cur.local_media_id || cur.id;
+        }
+    }, [currentIndex, items]);
+
+    useEffect(() => {
+        if (!visible || !activeItemIdRef.current || !Array.isArray(items) || items.length === 0) return;
+        const cur = items[currentIndex];
+        const curKey = cur ? (cur.local_media_id || cur.id) : null;
+        if (curKey !== activeItemIdRef.current) {
+            const foundIdx = items.findIndex((it) => (it.local_media_id || it.id) === activeItemIdRef.current || String(it.id) === String(activeItemIdRef.current));
+            if (foundIdx >= 0 && foundIdx !== currentIndex) {
+                setCurrentIndex(foundIdx);
+            }
+        }
+    }, [items, visible]);
+
     const activeItem = items && items[currentIndex] ? items[currentIndex] : null;
     const isCurrentVideo = Boolean(
         activeItem &&
@@ -723,7 +744,7 @@ export default function PhotoViewerModal({
 
                                 {/* Top Layer: 100% Full-resolution decrypted original image (razor-sharp up to 5x Pinch-to-Zoom!) */}
                                 <SecureImage
-                                    key={`full-${activeItem.id}`}
+                                    key={`full-${activeItem.local_media_id || activeItem.id}`}
                                     source={activeItem.stream_url || activeLocalThumbUri}
                                     fallbackSource={activeLocalThumbUri}
                                     placeholderSource={activeLocalThumbUri}
@@ -734,7 +755,7 @@ export default function PhotoViewerModal({
                                         { backgroundColor: 'transparent' },
                                     ]}
                                     resizeMode="contain"
-                                    showLoader={false}
+                                    showLoader={!activeLocalThumbUri}
                                     preferFullResolution={true}
                                 />
                             </Animated.View>

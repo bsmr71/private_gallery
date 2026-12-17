@@ -91,7 +91,12 @@ export default function VideoPlayerView({
         return LocalVaultService.getLocalUri(item);
     });
     const [resolvingLocal, setResolvingLocal] = useState(() => Boolean(item && !localPlayableUri));
+    const [retryNonce, setRetryNonce] = useState(0);
+    const resolvingLocalRef = useRef(resolvingLocal);
     const usingLocalRef = useRef(Boolean(localPlayableUri));
+    useEffect(() => {
+        resolvingLocalRef.current = resolvingLocal;
+    }, [resolvingLocal]);
 
     useEffect(() => {
         let isMounted = true;
@@ -178,21 +183,17 @@ export default function VideoPlayerView({
         };
         checkLocal();
         return () => { isMounted = false; };
-    }, [item?.id, item?.localUri]);
+    }, [item?.id, item?.localUri, retryNonce]);
 
-    // Resolve authenticated streaming URL with token (only for server-backed numeric DB IDs)
+    // 100% Decoupled: NEVER synthesize dead gallery.bsmrlab.com /api/media/<driveId>/stream URLs!
     const streamUrl = useMemo(() => {
         if (!item) return null;
-        if (item.is_local_only || String(item.id).startsWith('local_')) {
+        const raw = item.stream_url;
+        if (!raw || raw.includes('.enc') || raw.includes('gallery.bsmrlab.com')) {
             return null;
         }
-        let raw = item.stream_url;
-        // If stream_url contains an encrypted local path or is empty, fallback to API stream route
-        if (!raw || raw.includes('.enc')) {
-            raw = `/api/media/${item.id}/stream`;
-        }
         return MediaUrlHelper.resolve(raw);
-    }, [item?.id, item?.stream_url, item?.is_local_only]);
+    }, [item?.stream_url]);
 
     const token = MediaUrlHelper.getToken();
 
@@ -222,11 +223,13 @@ export default function VideoPlayerView({
         }
     }, [resolvingLocal, localPlayableUri, item, isVisible, streamUrl]);
 
-    // Initialize expo-video player with smooth loop, autoplay and 0.25s time update interval
+    // Initialize expo-video player cleanly: NEVER call p.play() while videoSource is null!
     const player = useVideoPlayer(videoSource, (p) => {
         p.loop = true;
         p.timeUpdateEventInterval = 0.25;
-        p.play();
+        if (videoSource?.uri) {
+            p.play();
+        }
     });
 
     // Synchronize player source when videoSource updates asynchronously
@@ -329,27 +332,12 @@ export default function VideoPlayerView({
                     setDuration(player.duration);
                 }
             } else if (event?.status === 'error') {
-                console.warn('[VideoPlayerView] Playback error encountered:', event?.error);
-                // If playback failed on a local file, evict the bad/corrupt local cache and immediately fallback to cloud streaming
-                if (usingLocalRef.current && streamUrl) {
-                    console.log('[VideoPlayerView] Corrupt or unreadable local cache. Evicting and falling back to cloud streaming...');
-                    usingLocalRef.current = false;
-                    setLocalPlayableUri(null);
-                    if (item?.id) {
-                        LocalVaultService.removeLocalMedia(item.id).catch(() => {});
-                    }
-                    if (player?.replaceAsync) {
-                        player.replaceAsync({
-                            uri: streamUrl,
-                            headers: token ? { Authorization: `Bearer ${token}` } : {},
-                            contentType: 'progressive',
-                        }).then(() => {
-                            player.play();
-                        }).catch(() => {});
-                        return;
-                    }
+                // Ignore spurious errors emitted while local .enc file is still decrypting (videoSource === null)
+                if (resolvingLocalRef.current || !currentLoadedUriRef.current) {
+                    return;
                 }
-
+                console.warn('[VideoPlayerView] Playback error encountered:', event?.error);
+                // NEVER delete the user's encrypted .enc vault file on playback error!
                 setIsBuffering(false);
                 setLoadError(event?.error?.message || 'Gagal memutar video');
             }
@@ -400,8 +388,8 @@ export default function VideoPlayerView({
         if (player.currentTime) setCurrentTime(player.currentTime);
         if (player.muted !== undefined) setIsMuted(player.muted);
 
-        // Auto-play when visible
-        if (isVisible) {
+        // Auto-play ONLY when visible AND a valid source URI is already loaded
+        if (isVisible && currentLoadedUriRef.current) {
             player.play();
             resetControlsTimeout();
         } else {
@@ -506,32 +494,16 @@ export default function VideoPlayerView({
         setIsBuffering(true);
         setFirstFrameRendered(false);
 
-        // Evict bad local cache on retry
-        if (item?.id) {
-            await LocalVaultService.removeLocalMedia(item.id).catch(() => {});
-        }
-        setLocalPlayableUri(null);
-        usingLocalRef.current = false;
-
-        if (player && streamUrl) {
+        // Delete ONLY the transient decrypted temp playback file (NEVER delete the user's encrypted .enc vault file!)
+        if (localPlayableUri && localPlayableUri.includes('transient_play_')) {
             try {
-                if (player.replaceAsync) {
-                    await player.replaceAsync({
-                        uri: streamUrl,
-                        headers: token ? { Authorization: `Bearer ${token}` } : {},
-                        contentType: 'progressive',
-                    });
-                }
-                player.replay();
-                player.play();
-            } catch (e) {
-                console.warn('[VideoPlayerView] Retry error:', e);
-                try {
-                    player.replay();
-                    player.play();
-                } catch (err2) {}
-            }
+                await FileSystemLegacy.deleteAsync(localPlayableUri, { idempotent: true });
+            } catch (e) {}
         }
+        currentLoadedUriRef.current = null;
+        setLocalPlayableUri(null);
+        setResolvingLocal(true);
+        setRetryNonce((n) => n + 1);
     };
 
     // Scrubber drag / touch handlers

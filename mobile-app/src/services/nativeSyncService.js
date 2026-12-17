@@ -1,6 +1,9 @@
-import { Platform, NativeModules } from 'react-native';
+import { Platform, NativeModules, NativeEventEmitter } from 'react-native';
 
 const { LuminaSyncModule } = NativeModules;
+const nativeSyncEmitter = (Platform.OS === 'android' && LuminaSyncModule)
+    ? new NativeEventEmitter(LuminaSyncModule)
+    : null;
 
 let notifee = null;
 let AndroidImportance = null;
@@ -198,6 +201,61 @@ export const NativeSyncService = {
             console.warn('[NativeSyncService] triggerImmediateBackgroundSync warning:', e?.message || e);
             return false;
         }
+    },
+
+    async updateForegroundSync(title, message, current, total) {
+        return await this.updateProgress(current, total, message || title || 'Menyinkronkan...');
+    },
+
+    isNativeIngestAvailable() {
+        return Boolean(Platform.OS === 'android' && LuminaSyncModule && typeof LuminaSyncModule.scanAndIngestFolder === 'function');
+    },
+
+    async scanSafFolderFast(folderUri) {
+        if (!folderUri || Platform.OS !== 'android' || !LuminaSyncModule?.scanSafFolderFast) return null;
+        try {
+            return await LuminaSyncModule.scanSafFolderFast(String(folderUri));
+        } catch (e) {
+            console.warn('[NativeSyncService] scanSafFolderFast warning:', e?.message || e);
+            return null;
+        }
+    },
+
+    async scanAndIngestFolder(folderUri, autoDelete = true) {
+        if (!folderUri || !this.isNativeIngestAvailable()) return null;
+        try {
+            return await LuminaSyncModule.scanAndIngestFolder(String(folderUri), Boolean(autoDelete));
+        } catch (e) {
+            console.warn('[NativeSyncService] scanAndIngestFolder warning:', e?.message || e);
+            return null;
+        }
+    },
+
+    async getNativeEngineStatus() {
+        if (Platform.OS !== 'android' || !LuminaSyncModule?.getNativeEngineStatus) {
+            return { isIngestRunning: false, isBackupRunning: false };
+        }
+        try {
+            return await LuminaSyncModule.getNativeEngineStatus();
+        } catch (e) {
+            return { isIngestRunning: false, isBackupRunning: false };
+        }
+    },
+
+    subscribeNativeIngestEvents({ onProgress, onItemIngested } = {}) {
+        if (!nativeSyncEmitter) return () => {};
+        const subs = [];
+        if (onProgress) {
+            subs.push(nativeSyncEmitter.addListener('LuminaVaultIngestProgress', onProgress));
+        }
+        if (onItemIngested) {
+            subs.push(nativeSyncEmitter.addListener('LuminaVaultItemIngested', onItemIngested));
+        }
+        return () => {
+            subs.forEach((s) => {
+                try { s.remove(); } catch (e) {}
+            });
+        };
     },
 
     async cancelNativeBackgroundSync() {

@@ -494,7 +494,14 @@ export default function LibraryScreen({ route, navigation }) {
             }
         });
 
-        // Also check periodically while app is actively kept open
+        // Fast lightweight foreground folder watcher (2.5s): detects new Vault folder files instantly without blocking UI!
+        const fastWatchInterval = setInterval(() => {
+            if (AppState.currentState === 'active' && !SecurityService.isDecoyMode()) {
+                SyncService.scanAndEncryptFolderFast().catch(() => {});
+            }
+        }, 2500);
+
+        // Connectivity & cloud backup check every 20 seconds
         const interval = setInterval(() => {
             if (AppState.currentState === 'active') {
                 checkConnectivity();
@@ -504,6 +511,7 @@ export default function LibraryScreen({ route, navigation }) {
 
         return () => {
             subscription.remove();
+            clearInterval(fastWatchInterval);
             clearInterval(interval);
         };
     }, [checkConnectivity, runAutoSync]);

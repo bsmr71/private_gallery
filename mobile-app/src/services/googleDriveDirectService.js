@@ -983,9 +983,30 @@ export const GoogleDriveDirectService = {
     },
 
     /**
+     * Check if a deterministic file name already exists in a Drive folder (prevents duplicate cloud uploads on retry!).
+     */
+    async findExistingFileInFolder(folderId, remoteName, accessToken) {
+        if (!folderId || !remoteName || !accessToken) return null;
+        try {
+            const escaped = String(remoteName).replace(/'/g, "\\'");
+            const q = `'${folderId}' in parents and name='${escaped}' and trashed=false`;
+            const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+            const res = await fetch(url, {
+                headers: { Authorization: `Bearer ${accessToken}` },
+            });
+            if (res.ok) {
+                const data = await res.json();
+                if (data.files && data.files.length > 0 && data.files[0].id) {
+                    return String(data.files[0].id);
+                }
+            }
+        } catch (e) { }
+        return null;
+    },
+
+    /**
      * Complete direct-to-Google-Drive upload for a single media item.
-     * 100% server-less: uploads media (encrypted .enc if available) and .meta manifest directly to Google Drive,
-     * stores in local vault for instant offline playback, and notifies server if online.
+     * 100% server-less & idempotent: uses deterministic SHA-256 filenames so retries NEVER create duplicates!
      */
     async directUploadMediaItem(fileAsset, {
         albumName = null,
@@ -1011,7 +1032,10 @@ export const GoogleDriveDirectService = {
         const ext = isVideo ? 'mp4' : (fileAsset.isWebP ? 'webp' : 'jpg');
         const timestamp = Date.now();
         const randStr = Math.random().toString(36).substring(2, 8);
-        const baseName = remoteBaseName || `media_${timestamp}_${randStr}`;
+        const shaPrefix = (fileAsset.sha256 && String(fileAsset.sha256).length >= 24)
+            ? `media_${String(fileAsset.sha256).slice(0, 24)}`
+            : null;
+        const baseName = remoteBaseName || shaPrefix || `media_${timestamp}_${randStr}`;
 
         // Use already-encrypted local file if provided (Local-First architecture)
         const isAlreadyEnc = Boolean(fileAsset.alreadyEncryptedUri);
@@ -1022,25 +1046,32 @@ export const GoogleDriveDirectService = {
         const rootFolderId = await this.ensureVaultFolder(token);
         const targetFolderId = albumName ? await this.ensureSubfolder(rootFolderId, albumName, token) : rootFolderId;
 
-        // 1. Upload main media file directly to Google Drive with resumable progress
+        // 1. Idempotency check: if identical deterministic file already exists in Drive folder, reuse its ID!
         onProgress && onProgress(10);
-        const driveFileId = await this.uploadEncryptedFile(
-            uploadSourceUri,
-            remoteMediaName,
-            (pct) => {
-                // map upload progress 10% - 85%
-                const mappedPct = Math.round(10 + (pct * 0.75));
-                onProgress && onProgress(mappedPct);
-            },
-            targetFolderId,
-            {
-                existingUploadUrl,
-                onSessionCreated,
-                isAbortedCheck,
-            }
-        );
+        let driveFileId = shaPrefix
+            ? await this.findExistingFileInFolder(targetFolderId, remoteMediaName, token)
+            : null;
+        if (!driveFileId) {
+            driveFileId = await this.uploadEncryptedFile(
+                uploadSourceUri,
+                remoteMediaName,
+                (pct) => {
+                    // map upload progress 10% - 85%
+                    const mappedPct = Math.round(10 + (pct * 0.75));
+                    onProgress && onProgress(mappedPct);
+                },
+                targetFolderId,
+                {
+                    existingUploadUrl,
+                    onSessionCreated,
+                    isAbortedCheck,
+                }
+            );
+        } else {
+            onProgress && onProgress(85);
+        }
 
-        // 2. Upload ENCRYPTED video thumbnail (Zero-Knowledge Drive: thumb_<base>.enc!)
+        // 2. Upload ENCRYPTED video thumbnail (Zero-Knowledge Drive: thumb_<base>.enc, idempotent!)
         let thumbDriveId = null;
         let thumbIsEncrypted = false;
         if (isVideo && fileAsset.thumbnailUri) {
@@ -1048,9 +1079,17 @@ export const GoogleDriveDirectService = {
             try {
                 onProgress && onProgress(88);
                 if (CryptoService.isNativeCryptoAvailable()) {
-                    await CryptoService.encryptFile(fileAsset.thumbnailUri, tempEncThumbUri);
-                    thumbDriveId = await this.uploadEncryptedFile(tempEncThumbUri, `thumb_${baseName}.enc`, null, targetFolderId);
-                    thumbIsEncrypted = true;
+                    const existingThumb = shaPrefix
+                        ? await this.findExistingFileInFolder(targetFolderId, `thumb_${baseName}.enc`, token)
+                        : null;
+                    if (existingThumb) {
+                        thumbDriveId = existingThumb;
+                        thumbIsEncrypted = true;
+                    } else {
+                        await CryptoService.encryptFile(fileAsset.thumbnailUri, tempEncThumbUri);
+                        thumbDriveId = await this.uploadEncryptedFile(tempEncThumbUri, `thumb_${baseName}.enc`, null, targetFolderId);
+                        thumbIsEncrypted = true;
+                    }
                 } else {
                     thumbDriveId = await this.uploadEncryptedFile(fileAsset.thumbnailUri, `thumb_${baseName}.jpg`, null, targetFolderId);
                 }
@@ -1061,7 +1100,7 @@ export const GoogleDriveDirectService = {
             }
         }
 
-        // 3. Upload .meta manifest directly to Google Drive
+        // 3. Upload .meta manifest directly to Google Drive (idempotent)
         onProgress && onProgress(92);
         const originalName = fileAsset.fileName || `${baseName}.${ext}`;
         const cleanTitle = originalName.replace(/\.[^.]+$/, '');
@@ -1095,7 +1134,8 @@ export const GoogleDriveDirectService = {
         }
 
         const metaRemoteName = `${baseName}.meta`;
-        const metaDriveId = await this.uploadSmallFile(metaRemoteName, metaPayload, 'application/json', targetFolderId);
+        const metaDriveId = (shaPrefix ? await this.findExistingFileInFolder(targetFolderId, metaRemoteName, token) : null)
+            || await this.uploadSmallFile(metaRemoteName, metaPayload, 'application/json', targetFolderId);
 
         // 4. Save to Local Vault so media is instantly available offline in Lumina mobile
         onProgress && onProgress(96);
