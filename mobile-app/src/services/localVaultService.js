@@ -24,6 +24,7 @@ let localFilesMap = new Map();
 let inMemoryCatalogMap = new Map();
 let catalogLoadedFromDisk = false;
 let catalogWriteChain = Promise.resolve();
+let indexWriteChain = Promise.resolve();
 let isInitialized = false;
 const activeDownloads = new Set();
 const visibleDownloadQueue = [];
@@ -504,13 +505,14 @@ export const LocalVaultService = {
             const direct = localFilesMap.get(idStr);
             if (direct) return direct;
 
-            // Search by driveFileId or filename
             for (const item of localFilesMap.values()) {
                 if (
+                    item.mediaId === idStr ||
                     item.driveFileId === idStr ||
-                    item.filename === idStr ||
-                    item.itemData?.original_filename === idStr
+                    item.sha256 === idStr ||
+                    item.localUri === idStr
                 ) {
+                    localFilesMap.set(idStr, item);
                     return item;
                 }
             }
@@ -518,35 +520,54 @@ export const LocalVaultService = {
         }
 
         const item = mediaIdOrItem;
-        const idStr = item.id !== undefined && item.id !== null ? String(item.id) : null;
-        if (idStr && localFilesMap.has(idStr)) {
-            return localFilesMap.get(idStr);
-        }
+        const candidates = [
+            item.id,
+            item.local_media_id,
+            item.drive_file_id,
+            item.google_drive_file_id,
+            item.file_id,
+        ].map(cleanStr).filter(Boolean);
 
-        const driveId = item.drive_file_id || item.google_drive_file_id || item.file_id;
-        if (driveId) {
-            const driveIdStr = String(driveId);
-            if (localFilesMap.has(driveIdStr)) {
-                const entry = localFilesMap.get(driveIdStr);
-                if (idStr && !localFilesMap.has(idStr)) {
-                    localFilesMap.set(idStr, { ...entry, mediaId: idStr, driveFileId: driveIdStr });
-                    this._persistIndex().catch(() => { });
+        for (const c of candidates) {
+            if (localFilesMap.has(c)) {
+                const found = localFilesMap.get(c);
+                // Alias other keys to the EXACT SAME entry object WITHOUT mutating entry.mediaId!
+                for (const alias of candidates) {
+                    if (!localFilesMap.has(alias)) {
+                        localFilesMap.set(alias, found);
+                    }
                 }
-                return entry;
+                return found;
             }
         }
 
-        const filename = item.original_filename || item.filename || item.title;
-        if (filename) {
-            for (const [key, entry] of localFilesMap.entries()) {
+        const targetSha = cleanStr(item.sha256);
+        const targetLocalUri = cleanStr(item.localUri);
+        if (targetSha || targetLocalUri) {
+            for (const entry of localFilesMap.values()) {
                 if (
-                    entry.filename === filename ||
-                    entry.itemData?.original_filename === filename ||
-                    entry.itemData?.title === filename
+                    (targetSha && entry.sha256 === targetSha) ||
+                    (targetLocalUri && entry.localUri === targetLocalUri)
                 ) {
-                    if (idStr && !localFilesMap.has(idStr)) {
-                        localFilesMap.set(idStr, { ...entry, mediaId: idStr });
-                        this._persistIndex().catch(() => { });
+                    for (const alias of candidates) {
+                        if (!localFilesMap.has(alias)) localFilesMap.set(alias, entry);
+                    }
+                    return entry;
+                }
+            }
+        }
+
+        // Strict fallback: match by filename ONLY when file size (> 0) also matches identically
+        const filename = cleanStr(item.original_filename || item.filename);
+        const itemSize = Number(item.size) || 0;
+        if (filename && itemSize > 0) {
+            for (const entry of localFilesMap.values()) {
+                if (
+                    (entry.filename === filename || entry.itemData?.original_filename === filename) &&
+                    Number(entry.size) === itemSize
+                ) {
+                    for (const alias of candidates) {
+                        if (!localFilesMap.has(alias)) localFilesMap.set(alias, entry);
                     }
                     return entry;
                 }
@@ -930,23 +951,81 @@ export const LocalVaultService = {
     },
 
     /**
-     * Persist current in-memory map to file-based JSON (supports 100,000+ items with ZERO 2MB Android CursorWindow limit!)
+     * Atomic Read-Merge-Write persist to .vault_index.json via serialized queue + .tmp swap.
+     * Preserves any concurrent native Kotlin VaultIngestEngine / VaultBackgroundWorker updates!
      */
     async _persistIndex() {
-        try {
-            const seen = new Set();
-            const list = [];
-            for (const entry of localFilesMap.values()) {
-                if (entry && entry.localUri && !seen.has(entry.localUri)) {
-                    seen.add(entry.localUri);
-                    list.push(entry);
+        indexWriteChain = indexWriteChain.then(async () => {
+            try {
+                const byUri = new Map();
+                const bySha = new Map();
+
+                // 1. Read disk entries first so we NEVER overwrite items written by Kotlin in background
+                try {
+                    const diskInfo = await FileSystemLegacy.getInfoAsync(INDEX_FILE);
+                    if (diskInfo.exists) {
+                        const rawDisk = await FileSystemLegacy.readAsStringAsync(INDEX_FILE);
+                        if (rawDisk) {
+                            const parsedDisk = JSON.parse(rawDisk);
+                            if (Array.isArray(parsedDisk)) {
+                                for (const raw of parsedDisk) {
+                                    const dEntry = sanitizeVaultEntry(raw);
+                                    if (!dEntry) continue;
+                                    byUri.set(dEntry.localUri, dEntry);
+                                    if (dEntry.sha256) bySha.set(dEntry.sha256, dEntry);
+                                }
+                            }
+                        }
+                    }
+                } catch (diskReadErr) { }
+
+                // 2. Overlay current in-memory localFilesMap (preserving disk driveFileId if RAM didn't have it yet)
+                const memSeen = new Set();
+                for (const rawMem of localFilesMap.values()) {
+                    const mem = sanitizeVaultEntry(rawMem);
+                    if (!mem || memSeen.has(mem.localUri)) continue;
+                    memSeen.add(mem.localUri);
+
+                    const existingDisk = byUri.get(mem.localUri) || (mem.sha256 ? bySha.get(mem.sha256) : null);
+                    if (existingDisk) {
+                        const merged = {
+                            ...existingDisk,
+                            ...mem,
+                            driveFileId: mem.driveFileId || existingDisk.driveFileId || null,
+                            thumbDriveId: mem.thumbDriveId || existingDisk.thumbDriveId || null,
+                            metaDriveId: mem.metaDriveId || existingDisk.metaDriveId || null,
+                            localThumbUri: mem.localThumbUri || existingDisk.localThumbUri || null,
+                        };
+                        if (merged.driveFileId) {
+                            merged.pendingBackup = false;
+                            merged.backupStatus = 'backed_up';
+                        }
+                        byUri.set(merged.localUri, merged);
+                        if (merged.sha256) bySha.set(merged.sha256, merged);
+                        localFilesMap.set(String(merged.mediaId), merged);
+                        if (merged.driveFileId) localFilesMap.set(String(merged.driveFileId), merged);
+                    } else {
+                        byUri.set(mem.localUri, mem);
+                        if (mem.sha256) bySha.set(mem.sha256, mem);
+                    }
                 }
+
+                // Remove any deleted URIs that were explicitly removed from localFilesMap in this session
+                const activeMemUris = new Set();
+                for (const v of localFilesMap.values()) {
+                    if (v?.localUri) activeMemUris.add(v.localUri);
+                }
+                const finalList = Array.from(byUri.values()).filter((e) => activeMemUris.has(e.localUri));
+
+                const tmpIdx = `${INDEX_FILE}.tmp_${Date.now()}`;
+                await FileSystemLegacy.writeAsStringAsync(tmpIdx, JSON.stringify(finalList));
+                await FileSystemLegacy.moveAsync({ from: tmpIdx, to: INDEX_FILE });
+                notifyListeners();
+            } catch (err) {
+                console.warn('[LocalVaultService] Persist index error:', err);
             }
-            await FileSystemLegacy.writeAsStringAsync(INDEX_FILE, JSON.stringify(list));
-            notifyListeners();
-        } catch (err) {
-            console.warn('[LocalVaultService] Persist index error:', err);
-        }
+        }).catch(() => { });
+        return await indexWriteChain;
     },
 
     /**
@@ -1105,7 +1184,7 @@ export const LocalVaultService = {
                 if (seenDriveIds.has(dId)) continue;
                 const remoteSha = cleanStr(it.sha256);
                 if (remoteSha && seenSha256.has(remoteSha)) continue;
-                // Also deduplicate deterministic Drive names media_<sha256_24>.enc against local sha256!
+                // Self-healing deduplication for deterministic Drive names media_<sha256_24>.enc against local sha256!
                 const detMatch = String(it.original_filename || '').match(/^media_([0-9a-f]{24})\.enc$/i);
                 if (detMatch) {
                     const prefix = detMatch[1].toLowerCase();
@@ -1116,7 +1195,25 @@ export const LocalVaultService = {
                             break;
                         }
                     }
-                    if (matchedLocal) continue;
+                    if (matchedLocal) {
+                        // Auto-heal local entry if its driveFileId wasn't linked yet!
+                        const localEntry = localFilesMap.get(`v_${prefix}`);
+                        if (localEntry && !cleanStr(localEntry.driveFileId)) {
+                            localEntry.driveFileId = dId;
+                            localEntry.pendingBackup = false;
+                            localEntry.backupStatus = 'backed_up';
+                            localFilesMap.set(dId, localEntry);
+                            const row = list.find((r) => r.local_media_id === `v_${prefix}`);
+                            if (row) {
+                                row.drive_file_id = dId;
+                                row.pending_backup = false;
+                                row.backup_status = 'backed_up';
+                                row.is_local_only = false;
+                            }
+                        }
+                        seenDriveIds.add(dId);
+                        continue;
+                    }
                 }
 
                 seenDriveIds.add(dId);
@@ -1295,10 +1392,31 @@ export const LocalVaultService = {
                     // Non-fatal: will be lazily generated on first render if needed
                 }
             } else if (extraMeta.alreadyEncrypted && CryptoService.isNativeCryptoAvailable()) {
-                // Downloaded .enc from Google Drive: decrypt to temp once to build instant 0ms crisp 720px HD local thumbnail!
+                // Downloaded .enc from Google Drive: decrypt to temp once to compute SHA-256 & build instant 720px HD local thumbnail!
                 const tempDecUri = `${FileSystemLegacy.cacheDirectory}thumb_dec_${safeThumbKey}_${Date.now()}.${isVideo ? 'mp4' : 'jpg'}`;
                 try {
                     await CryptoService.decryptFile(finalTargetUri, tempDecUri);
+                    if (!computedSha256) {
+                        computedSha256 = await CryptoService.computeFileSha256(tempDecUri);
+                    }
+                    // Deduplicate if an identical SHA-256 already exists locally on the phone!
+                    if (computedSha256 && !extraMeta.allowDuplicate) {
+                        const existingDup = this.findBySha256(computedSha256);
+                        if (existingDup && existingDup.localUri && existingDup.localUri !== finalTargetUri) {
+                            const existingInfo = await FileSystemLegacy.getInfoAsync(existingDup.localUri);
+                            if (existingInfo.exists) {
+                                try { await FileSystemLegacy.deleteAsync(finalTargetUri, { idempotent: true }); } catch (e) { }
+                                if (extraMeta.driveFileId && !cleanStr(existingDup.driveFileId)) {
+                                    existingDup.driveFileId = String(extraMeta.driveFileId);
+                                    existingDup.pendingBackup = false;
+                                    existingDup.backupStatus = 'backed_up';
+                                    localFilesMap.set(String(extraMeta.driveFileId), existingDup);
+                                    await this._persistIndex();
+                                }
+                                return existingDup.localUri;
+                            }
+                        }
+                    }
                     const thumbDest = `${VAULT_DIR}thumb_v${THUMB_VERSION}_${safeThumbKey}.jpg`;
                     if (isVideo) {
                         const VideoThumbnails = require('expo-video-thumbnails');
@@ -1427,13 +1545,15 @@ export const LocalVaultService = {
         const now = Date.now();
         const seen = new Set();
         const pending = [];
+        const TEN_MIN_MS = 10 * 60 * 1000;
         for (const entry of localFilesMap.values()) {
             if (!entry || !entry.localUri || seen.has(entry.localUri)) continue;
             seen.add(entry.localUri);
             const status = resolveBackupStatus(entry);
             if (!cleanStr(entry.driveFileId) && status !== 'backed_up') {
-                // Never double-upload an item already actively uploading in UploadModal/UploadScreen/WorkManager!
-                if (!includeBackoff && status === 'backing_up') {
+                // Never double-upload an item actively uploading (< 10m), while auto-recovering stale crashed uploads (> 10m)!
+                const activeUploadLock = status === 'backing_up' && entry.backingUpStartedAt && (now - entry.backingUpStartedAt) < TEN_MIN_MS;
+                if (!includeBackoff && activeUploadLock) {
                     continue;
                 }
                 if (!includeBackoff && entry.backupNextRetryAt && entry.backupNextRetryAt > now) {
@@ -1460,6 +1580,8 @@ export const LocalVaultService = {
         const updatedEntry = {
             ...entry,
             ...patch,
+            ...(patch.backupStatus === 'backing_up' ? { backingUpStartedAt: Date.now() } : {}),
+            ...(patch.backupStatus && patch.backupStatus !== 'backing_up' ? { backingUpStartedAt: 0 } : {}),
             itemData: {
                 ...(entry.itemData || {}),
                 ...(patch.backupStatus ? { backup_status: patch.backupStatus, pending_backup: patch.backupStatus !== 'backed_up' } : {}),
@@ -1773,12 +1895,19 @@ export const LocalVaultService = {
         } catch (e) { }
     },
 
-    async _updateCatalogFileItem(idOrDriveId, patch) {
+    async _updateCatalogFileItem(idOrDriveId, patch, extraDriveId = null) {
         try {
-            const target = String(idOrDriveId);
+            const targets = new Set([cleanStr(idOrDriveId), cleanStr(extraDriveId)].filter(Boolean));
+            if (targets.size === 0) return;
             let changed = false;
             for (const [k, it] of inMemoryCatalogMap.entries()) {
-                if (it && (k === target || String(it.id) === target || String(it.drive_file_id || '') === target || String(it.local_media_id || '') === target)) {
+                if (
+                    it &&
+                    (targets.has(k) ||
+                        targets.has(String(it.id || '')) ||
+                        targets.has(String(it.drive_file_id || '')) ||
+                        targets.has(String(it.local_media_id || '')))
+                ) {
                     inMemoryCatalogMap.set(k, { ...it, ...patch });
                     changed = true;
                 }
@@ -1882,7 +2011,7 @@ export const LocalVaultService = {
             await this._persistIndex();
         }
 
-        await this._updateCatalogFileItem(targetId, { is_favorite: nextFav });
+        await this._updateCatalogFileItem(targetId, { is_favorite: nextFav }, entry?.driveFileId || objItem?.drive_file_id);
         if (entry?.driveFileId) {
             this._syncMetadataToDriveBackground(entry).catch(() => { });
         }
@@ -1908,7 +2037,7 @@ export const LocalVaultService = {
             await this._persistIndex();
         }
 
-        await this._updateCatalogFileItem(targetId, { title: trimmed });
+        await this._updateCatalogFileItem(targetId, { title: trimmed }, entry?.driveFileId || objItem?.drive_file_id);
         if (entry?.driveFileId) {
             this._syncMetadataToDriveBackground(entry).catch(() => { });
         }
@@ -1936,7 +2065,7 @@ export const LocalVaultService = {
                     this._syncMetadataToDriveBackground(entry).catch(() => { });
                 }
             }
-            await this._updateCatalogFileItem(id, { is_hidden_vault: Boolean(isHidden) });
+            await this._updateCatalogFileItem(id, { is_hidden_vault: Boolean(isHidden) }, entry?.driveFileId);
         }
 
         await this._persistIndex();
@@ -2101,7 +2230,7 @@ export const LocalVaultService = {
                     }
                     processed++;
                 }
-                await this._updateCatalogFileItem(id, { album_id: targetAlbumId, album_name: cleanAlbum });
+                await this._updateCatalogFileItem(id, { album_id: targetAlbumId, album_name: cleanAlbum }, entry?.driveFileId);
             }
         }
 

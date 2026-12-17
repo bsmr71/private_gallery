@@ -360,17 +360,41 @@ export const SyncService = {
         // =========================================================================
         // FAST UNIFIED NATIVE PATH (Android SAF -> Kotlin VaultIngestEngine.kt)
         // Zero-copy single-pass AES-256-GCM + SHA-256 + 720px thumb + Cross-Layer Lock!
+        // Used for BOTH automatic watcher (assets === null) AND manual VaultSyncModal (SAF pendingAssets)!
         // =========================================================================
+        if (Array.isArray(assets) && assets.length === 0) {
+            return {
+                alreadyRunning: false,
+                successCount: 0,
+                failCount: 0,
+                deletedCount: 0,
+                lastError: null,
+                isCancelled: false,
+            };
+        }
+
         const folderUriForNative = await StorageService.getVaultDirectoryUri();
-        const canUseNativeDirect = (
-            !Array.isArray(assets) &&
+        const safAssetsFilter = Array.isArray(assets)
+            ? assets.filter((a) => a && a.isSafFile && typeof a.uri === 'string' && a.uri.startsWith('content://'))
+            : null;
+        const remainingNonSafAssets = Array.isArray(assets)
+            ? assets.filter((a) => !(a && a.isSafFile && typeof a.uri === 'string' && a.uri.startsWith('content://')))
+            : [];
+
+        const canUseNativeDirect = Boolean(
             folderUriForNative &&
             folderUriForNative.startsWith('content://') &&
-            NativeSyncService.isNativeIngestAvailable()
+            NativeSyncService.isNativeIngestAvailable() &&
+            (!Array.isArray(assets) || (safAssetsFilter && safAssetsFilter.length > 0))
         );
+
+        let nativeAccSuccess = 0;
+        let nativeAccFail = 0;
+        let nativeAccDeleted = 0;
 
         if (canUseNativeDirect) {
             const autoDelete = await StorageService.getAutoDeleteLocal();
+            const allowedUris = Array.isArray(safAssetsFilter) ? safAssetsFilter.map((a) => a.uri) : null;
             isLocalEncryptRunning = true;
             isLocalEncryptAborted = false;
             let unsubEvents = null;
@@ -405,39 +429,45 @@ export const SyncService = {
                     },
                 });
 
-                const res = await NativeSyncService.scanAndIngestFolder(folderUriForNative, autoDelete);
+                const res = await NativeSyncService.scanAndIngestFolder(folderUriForNative, autoDelete, allowedUris);
                 if (res) {
                     if (res.encryptedCount > 0) {
                         await LocalVaultService.reloadFromDisk();
                     }
-                    isLocalEncryptRunning = false;
-                    updateLocalEngineState({
-                        active: false,
-                        percentage: 100,
-                        filename: res.encryptedCount > 0 ? `${res.encryptedCount} berkas terenkripsi instan di HP` : 'Brankas lokal siap',
-                        successCount: res.encryptedCount || 0,
-                        failCount: res.failCount || 0,
-                        deletedCount: res.deletedCount || 0,
-                    });
+                    nativeAccSuccess = res.encryptedCount || 0;
+                    nativeAccFail = res.failCount || 0;
+                    nativeAccDeleted = res.deletedCount || 0;
 
-                    if (triggerBackupAfter && (res.encryptedCount || 0) > 0 && !isCloudBackupRunning) {
-                        this.runCloudBackupWorker({
-                            cloudAlbumId,
-                            forceRetryAll: false,
-                            includePull: false,
-                            silent: false,
-                        }).catch(() => { });
+                    if (remainingNonSafAssets.length === 0) {
+                        isLocalEncryptRunning = false;
+                        updateLocalEngineState({
+                            active: false,
+                            percentage: 100,
+                            filename: nativeAccSuccess > 0 ? `${nativeAccSuccess} berkas terenkripsi instan di HP` : 'Brankas lokal siap',
+                            successCount: nativeAccSuccess,
+                            failCount: nativeAccFail,
+                            deletedCount: nativeAccDeleted,
+                        });
+
+                        if (triggerBackupAfter && nativeAccSuccess > 0 && !isCloudBackupRunning) {
+                            this.runCloudBackupWorker({
+                                cloudAlbumId,
+                                forceRetryAll: false,
+                                includePull: false,
+                                silent: false,
+                            }).catch(() => { });
+                        }
+
+                        return {
+                            alreadyRunning: Boolean(res.alreadyRunning),
+                            successCount: nativeAccSuccess,
+                            failCount: nativeAccFail,
+                            deletedCount: nativeAccDeleted,
+                            autoDeleteRequested: autoDelete,
+                            lastError: null,
+                            isCancelled: false,
+                        };
                     }
-
-                    return {
-                        alreadyRunning: Boolean(res.alreadyRunning),
-                        successCount: res.encryptedCount || 0,
-                        failCount: res.failCount || 0,
-                        deletedCount: res.deletedCount || 0,
-                        autoDeleteRequested: autoDelete,
-                        lastError: null,
-                        isCancelled: false,
-                    };
                 }
             } catch (nativeErr) {
                 console.warn('[SyncService] Native ingest fallback to JS:', nativeErr?.message || nativeErr);
@@ -447,7 +477,9 @@ export const SyncService = {
             }
         }
 
-        let targetAssets = Array.isArray(assets) ? assets : null;
+        let targetAssets = Array.isArray(assets)
+            ? (nativeAccSuccess > 0 ? remainingNonSafAssets : assets)
+            : null;
         if (!targetAssets) {
             targetAssets = await this.scanVaultFolder();
         }

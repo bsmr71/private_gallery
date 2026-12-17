@@ -221,10 +221,11 @@ export const NativeSyncService = {
         }
     },
 
-    async scanAndIngestFolder(folderUri, autoDelete = true) {
+    async scanAndIngestFolder(folderUri, autoDelete = true, allowedUris = null) {
         if (!folderUri || !this.isNativeIngestAvailable()) return null;
         try {
-            return await LuminaSyncModule.scanAndIngestFolder(String(folderUri), Boolean(autoDelete));
+            const uriList = Array.isArray(allowedUris) && allowedUris.length > 0 ? allowedUris : null;
+            return await LuminaSyncModule.scanAndIngestFolder(String(folderUri), Boolean(autoDelete), uriList);
         } catch (e) {
             console.warn('[NativeSyncService] scanAndIngestFolder warning:', e?.message || e);
             return null;
