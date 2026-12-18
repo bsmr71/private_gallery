@@ -1,9 +1,10 @@
-import { Platform, NativeModules, NativeEventEmitter } from 'react-native';
+import { Platform, NativeModules, NativeEventEmitter, PermissionsAndroid } from 'react-native';
 
 const { LuminaSyncModule } = NativeModules;
 const nativeSyncEmitter = (Platform.OS === 'android' && LuminaSyncModule)
     ? new NativeEventEmitter(LuminaSyncModule)
     : null;
+let didPromptBatteryThisSession = false;
 
 let notifee = null;
 let AndroidImportance = null;
@@ -53,7 +54,7 @@ export const NativeSyncService = {
 
         try {
             if (notifee) {
-                try { await notifee.requestPermission(); } catch (pErr) {}
+                try { await notifee.requestPermission(); } catch (pErr) { }
             }
 
             lastNotificationUpdate = Date.now();
@@ -151,7 +152,7 @@ export const NativeSyncService = {
             }
 
             if (notifee) {
-                await notifee.cancelNotification(SYNC_NOTIFICATION_ID).catch(() => {});
+                await notifee.cancelNotification(SYNC_NOTIFICATION_ID).catch(() => { });
                 if (summary && (summary.successCount > 0 || summary.failCount > 0)) {
                     await ensureSyncChannel();
                     const isAllSuccess = (summary.failCount || 0) === 0;
@@ -244,13 +245,85 @@ export const NativeSyncService = {
     },
 
     subscribeNativeIngestEvents({ onProgress, onItemIngested } = {}) {
-        if (!nativeSyncEmitter) return () => {};
+        if (!nativeSyncEmitter) return () => { };
         const subs = [];
         if (onProgress) {
             subs.push(nativeSyncEmitter.addListener('LuminaVaultIngestProgress', onProgress));
         }
         if (onItemIngested) {
             subs.push(nativeSyncEmitter.addListener('LuminaVaultItemIngested', onItemIngested));
+        }
+        return () => {
+            subs.forEach((s) => {
+                try { s.remove(); } catch (e) { }
+            });
+        };
+    },
+
+    /**
+     * Request Android 13+ POST_NOTIFICATIONS & one-time Battery Optimization Exemption
+     * so long multi-GB background downloads survive app exit, lock screen & OEM battery savers!
+     */
+    async ensureBackgroundPermissions(promptBattery = true) {
+        if (Platform.OS !== 'android') return;
+        try {
+            if (Platform.Version >= 33 && PermissionsAndroid?.PERMISSIONS?.POST_NOTIFICATIONS) {
+                const hasNotif = await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+                if (!hasNotif) {
+                    await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+                }
+            }
+        } catch (e) {}
+
+        if (promptBattery && !didPromptBatteryThisSession && LuminaSyncModule?.isIgnoringBatteryOptimizations) {
+            try {
+                const ignoring = await LuminaSyncModule.isIgnoringBatteryOptimizations();
+                if (!ignoring && LuminaSyncModule?.requestBatteryOptimizationExemption) {
+                    didPromptBatteryThisSession = true;
+                    await LuminaSyncModule.requestBatteryOptimizationExemption();
+                }
+            } catch (e) {}
+        }
+    },
+
+    isNativeDriveDownloadAvailable() {
+        return Boolean(Platform.OS === 'android' && LuminaSyncModule && typeof LuminaSyncModule.startNativeDriveDownload === 'function');
+    },
+
+    async startNativeDriveDownload({ albumName = null, specificIds = null } = {}) {
+        if (!this.isNativeDriveDownloadAvailable()) return false;
+        await this.ensureBackgroundPermissions(true);
+        const cleanAlbum = albumName ? String(albumName) : null;
+        const cleanIds = Array.isArray(specificIds) && specificIds.length > 0 ? specificIds.map(String) : null;
+        return Boolean(await LuminaSyncModule.startNativeDriveDownload(cleanAlbum, cleanIds));
+    },
+
+    async cancelNativeDriveDownload() {
+        if (!LuminaSyncModule?.cancelNativeDriveDownload) return false;
+        try {
+            return Boolean(await LuminaSyncModule.cancelNativeDriveDownload());
+        } catch (e) {
+            return false;
+        }
+    },
+
+    async getNativeDriveDownloadState() {
+        if (!LuminaSyncModule?.getNativeDriveDownloadState) return null;
+        try {
+            return await LuminaSyncModule.getNativeDriveDownloadState();
+        } catch (e) {
+            return null;
+        }
+    },
+
+    subscribeNativeDriveDownload({ onProgress, onComplete } = {}) {
+        if (!nativeSyncEmitter) return () => {};
+        const subs = [];
+        if (onProgress) {
+            subs.push(nativeSyncEmitter.addListener('LuminaDriveDownloadProgress', onProgress));
+        }
+        if (onComplete) {
+            subs.push(nativeSyncEmitter.addListener('LuminaDriveDownloadComplete', onComplete));
         }
         return () => {
             subs.forEach((s) => {

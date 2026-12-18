@@ -49,6 +49,7 @@ export default function LocalOfflineSyncModal({
     const refreshStats = useCallback(async () => {
         try {
             await LocalVaultService.init();
+            await LocalVaultService.syncNativeDownloadState();
             const count = LocalVaultService.getLocalCount();
             const usage = await LocalVaultService.getVaultStorageUsage();
             setLocalCount(count);
@@ -66,9 +67,20 @@ export default function LocalOfflineSyncModal({
     }, []);
 
     useEffect(() => {
-        if (visible) {
-            refreshStats();
-        }
+        if (!visible) return;
+        refreshStats();
+        const unsub = LocalVaultService.subscribeDownloadProgress((prog) => {
+            if (!prog) return;
+            setProgress(prog);
+            setDownloading(Boolean(prog.isRunning));
+            setLocalCount(LocalVaultService.getLocalCount());
+            if (!prog.isRunning) {
+                refreshStats();
+            }
+        });
+        return () => {
+            unsub && unsub();
+        };
     }, [visible, refreshStats]);
 
     // Periodically update progress if download is running

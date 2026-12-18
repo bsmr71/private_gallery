@@ -464,11 +464,28 @@ export default function LibraryScreen({ route, navigation }) {
                 setLocalVaultVer((v) => v + 1);
             }
         });
+        const unsubDownloadAll = LocalVaultService.subscribeDownloadProgress((prog) => {
+            if (!isMounted || !prog) return;
+            setDownloadAllState({
+                isRunning: Boolean(prog.isRunning),
+                current: prog.current || 0,
+                total: prog.total || 0,
+                percentage: prog.percentage || 0,
+                activeFilename: prog.activeFilename || '',
+            });
+            if (!prog.isRunning) {
+                setLocalVaultVer((v) => v + 1);
+            }
+        });
+        // Re-attach immediately if a Native Kotlin ForegroundService / WorkManager download is already running!
+        LocalVaultService.syncNativeDownloadState().catch(() => {});
+
         return () => {
             isMounted = false;
             if (vaultRefreshTimer) clearTimeout(vaultRefreshTimer);
             unsubVault && unsubVault();
             unsubAutoSync && unsubAutoSync();
+            unsubDownloadAll && unsubDownloadAll();
         };
     }, [fetchMedia, runAutoSync, filterTab]);
 
@@ -485,7 +502,8 @@ export default function LibraryScreen({ route, navigation }) {
     useEffect(() => {
         const subscription = AppState.addEventListener('change', (nextAppState) => {
             if (nextAppState === 'active') {
-                // Reload disk index first so any items encrypted/backed up by Native Kotlin WorkManager appear immediately!
+                // Re-attach live background download banner & reload disk index written by Native ForegroundService / WorkManager!
+                LocalVaultService.syncNativeDownloadState().catch(() => {});
                 LocalVaultService.reloadFromDisk().then(() => {
                     fetchMedia(1, true);
                 }).catch(() => {});

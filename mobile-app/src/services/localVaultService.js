@@ -381,57 +381,87 @@ export const LocalVaultService = {
     },
 
     /**
-     * Reload vault index from disk with safe MERGE (never clobbers in-memory entries or loses driveFileId!).
+     * Reload vault index & catalog from disk with safe MERGE (never clobbers in-memory entries or loses driveFileId!).
      */
     async reloadFromDisk() {
         try {
+            let didChange = false;
             const idxFileInfo = await FileSystemLegacy.getInfoAsync(INDEX_FILE);
-            if (!idxFileInfo.exists) return;
-            const rawFileIndex = await FileSystemLegacy.readAsStringAsync(INDEX_FILE);
-            if (!rawFileIndex) return;
-            const parsed = JSON.parse(rawFileIndex);
-            if (!Array.isArray(parsed)) return;
+            if (idxFileInfo.exists) {
+                const rawFileIndex = await FileSystemLegacy.readAsStringAsync(INDEX_FILE);
+                if (rawFileIndex) {
+                    const parsed = JSON.parse(rawFileIndex);
+                    if (Array.isArray(parsed)) {
+                        const mergedByUri = new Map();
+                        const mergedBySha = new Map();
 
-            const mergedByUri = new Map();
-            const mergedBySha = new Map();
+                        // 1. Seed from disk (authoritative for native VaultIngestEngine, VaultDriveDownloadEngine & VaultBackgroundWorker)
+                        for (const raw of parsed) {
+                            const item = sanitizeVaultEntry(raw);
+                            if (!item || (item.size && item.size < 512)) continue;
+                            mergedByUri.set(item.localUri, item);
+                            if (item.sha256) mergedBySha.set(item.sha256, item);
+                        }
 
-            // 1. Seed from disk (authoritative for native VaultIngestEngine & VaultBackgroundWorker)
-            for (const raw of parsed) {
-                const item = sanitizeVaultEntry(raw);
-                if (!item || (item.size && item.size < 512)) continue;
-                mergedByUri.set(item.localUri, item);
-                if (item.sha256) mergedBySha.set(item.sha256, item);
-            }
+                        // 2. Preserve any in-memory-only updates (e.g. driveFileId or thumb just written in JS)
+                        for (const memRaw of localFilesMap.values()) {
+                            const mem = sanitizeVaultEntry(memRaw);
+                            if (!mem) continue;
+                            const disk = mergedByUri.get(mem.localUri) || (mem.sha256 ? mergedBySha.get(mem.sha256) : null);
+                            if (disk) {
+                                if (!disk.driveFileId && mem.driveFileId) {
+                                    disk.driveFileId = mem.driveFileId;
+                                    disk.pendingBackup = false;
+                                    disk.backupStatus = 'backed_up';
+                                }
+                                if (!disk.localThumbUri && mem.localThumbUri) {
+                                    disk.localThumbUri = mem.localThumbUri;
+                                    disk.thumbVersion = mem.thumbVersion || disk.thumbVersion;
+                                }
+                            } else {
+                                mergedByUri.set(mem.localUri, mem);
+                                if (mem.sha256) mergedBySha.set(mem.sha256, mem);
+                            }
+                        }
 
-            // 2. Preserve any in-memory-only updates (e.g. driveFileId or thumb just written in JS)
-            for (const memRaw of localFilesMap.values()) {
-                const mem = sanitizeVaultEntry(memRaw);
-                if (!mem) continue;
-                const disk = mergedByUri.get(mem.localUri) || (mem.sha256 ? mergedBySha.get(mem.sha256) : null);
-                if (disk) {
-                    if (!disk.driveFileId && mem.driveFileId) {
-                        disk.driveFileId = mem.driveFileId;
-                        disk.pendingBackup = false;
-                        disk.backupStatus = 'backed_up';
+                        const nextMap = new Map();
+                        for (const item of mergedByUri.values()) {
+                            nextMap.set(String(item.mediaId), item);
+                            if (item.driveFileId) nextMap.set(String(item.driveFileId), item);
+                        }
+                        localFilesMap = nextMap;
+                        didChange = true;
                     }
-                    if (!disk.localThumbUri && mem.localThumbUri) {
-                        disk.localThumbUri = mem.localThumbUri;
-                        disk.thumbVersion = mem.thumbVersion || disk.thumbVersion;
-                    }
-                } else {
-                    mergedByUri.set(mem.localUri, mem);
-                    if (mem.sha256) mergedBySha.set(mem.sha256, mem);
                 }
             }
 
-            const nextMap = new Map();
-            for (const item of mergedByUri.values()) {
-                nextMap.set(String(item.mediaId), item);
-                if (item.driveFileId) nextMap.set(String(item.driveFileId), item);
-            }
-            localFilesMap = nextMap;
+            // Also merge .vault_catalog.json written by Native VaultDriveDownloadEngine while app was in background
+            try {
+                const catInfo = await FileSystemLegacy.getInfoAsync(CATALOG_FILE);
+                if (catInfo.exists) {
+                    const rawCatalog = await FileSystemLegacy.readAsStringAsync(CATALOG_FILE);
+                    if (rawCatalog) {
+                        const parsedCat = JSON.parse(rawCatalog);
+                        if (Array.isArray(parsedCat) && parsedCat.length > 0) {
+                            for (const it of parsedCat) {
+                                if (it && (it.drive_file_id || it.id)) {
+                                    const key = String(it.drive_file_id || it.id);
+                                    if (!inMemoryCatalogMap.has(key)) {
+                                        inMemoryCatalogMap.set(key, it);
+                                        didChange = true;
+                                    }
+                                }
+                            }
+                            catalogLoadedFromDisk = true;
+                        }
+                    }
+                }
+            } catch (catReloadErr) { }
+
             isInitialized = true;
-            notifyListeners();
+            if (didChange) {
+                notifyListeners();
+            }
         } catch (err) {
             console.warn('[LocalVaultService] reloadFromDisk warning:', err?.message || err);
         }
@@ -2434,6 +2464,11 @@ export const LocalVaultService = {
 
     _downloadCancelled: false,
     _isDownloadingAll: false,
+    _downloadListeners: new Set(),
+    _activeDownloadCallbacks: new Set(),
+    _nativeDownloadUnsub: null,
+    _lastNativeDiskReloadCount: 0,
+    _lastHandledNativeFinishAt: 0,
     _downloadProgress: {
         current: 0,
         total: 0,
@@ -2452,16 +2487,184 @@ export const LocalVaultService = {
         };
     },
 
+    subscribeDownloadProgress(cb) {
+        if (typeof cb !== 'function') return () => {};
+        this._downloadListeners.add(cb);
+        return () => this._downloadListeners.delete(cb);
+    },
+
+    _notifyDownloadListeners() {
+        const snap = this.getDownloadProgress();
+        this._downloadListeners.forEach((cb) => {
+            try { cb(snap); } catch (e) {}
+        });
+    },
+
+    _ensureNativeDownloadBridge() {
+        if (this._nativeDownloadUnsub) return;
+        let NativeSyncService = null;
+        try {
+            NativeSyncService = require('./nativeSyncService').NativeSyncService;
+        } catch (e) {}
+        if (!NativeSyncService?.isNativeDriveDownloadAvailable || !NativeSyncService.isNativeDriveDownloadAvailable()) {
+            return;
+        }
+
+        this._nativeDownloadUnsub = NativeSyncService.subscribeNativeDriveDownload({
+            onProgress: (snap) => {
+                if (!snap) return;
+                this._isDownloadingAll = snap.isRunning !== false;
+                this._downloadProgress = {
+                    current: snap.current || 0,
+                    total: snap.total || 0,
+                    percentage: snap.percentage || 0,
+                    activeFilename: snap.activeFilename || '',
+                };
+                const prog = this.getDownloadProgress();
+                this._notifyDownloadListeners();
+                this._activeDownloadCallbacks.forEach((cb) => {
+                    try { cb.onProgress && cb.onProgress(prog); } catch (e) {}
+                });
+
+                const newlySaved = Number(snap.successCount) || 0;
+                if (newlySaved - this._lastNativeDiskReloadCount >= 8) {
+                    this._lastNativeDiskReloadCount = newlySaved;
+                    this.reloadFromDisk().catch(() => {});
+                }
+            },
+            onComplete: async (snap) => {
+                this._isDownloadingAll = false;
+                this._lastNativeDiskReloadCount = 0;
+                if (snap?.finishedAt) {
+                    this._lastHandledNativeFinishAt = Number(snap.finishedAt) || Date.now();
+                }
+                this._downloadProgress = {
+                    current: snap?.current || 0,
+                    total: snap?.total || 0,
+                    percentage: snap?.cancelled ? (snap?.percentage || 0) : 100,
+                    activeFilename: snap?.cancelled
+                        ? 'Dibatalkan'
+                        : (snap?.error ? String(snap.error) : 'Selesai'),
+                };
+
+                await this.reloadFromDisk().catch(() => {});
+                try {
+                    const { Image: ExpoImage } = require('expo-image');
+                    if (ExpoImage?.clearMemoryCache) await ExpoImage.clearMemoryCache();
+                } catch (e) {}
+
+                this._notifyDownloadListeners();
+
+                const callbacks = Array.from(this._activeDownloadCallbacks);
+                this._activeDownloadCallbacks.clear();
+                for (const cb of callbacks) {
+                    try {
+                        if (snap?.error && !snap?.cancelled) {
+                            cb.onError && cb.onError(new Error(String(snap.error)));
+                        } else {
+                            cb.onComplete && cb.onComplete({
+                                successCount: snap?.successCount || 0,
+                                total: snap?.total || 0,
+                                skippedCount: snap?.skippedCount || 0,
+                                failedCount: snap?.failedCount || 0,
+                                cancelled: Boolean(snap?.cancelled),
+                            });
+                        }
+                    } catch (e) {}
+                }
+            },
+        });
+    },
+
+    /**
+     * Re-attach JS state & UI to a running (or recently completed/resumable) Native Kotlin background download!
+     * Called on LibraryScreen mount, AppState === 'active', and LocalOfflineSyncModal open.
+     */
+    async syncNativeDownloadState() {
+        this._ensureNativeDownloadBridge();
+        let NativeSyncService = null;
+        try {
+            NativeSyncService = require('./nativeSyncService').NativeSyncService;
+        } catch (e) {}
+        if (!NativeSyncService?.isNativeDriveDownloadAvailable || !NativeSyncService.isNativeDriveDownloadAvailable()) {
+            return this.getDownloadProgress();
+        }
+
+        try {
+            const state = await NativeSyncService.getNativeDriveDownloadState();
+            if (!state) return this.getDownloadProgress();
+
+            if (state.isRunning) {
+                this._isDownloadingAll = true;
+                this._downloadProgress = {
+                    current: state.current || 0,
+                    total: state.total || 0,
+                    percentage: state.percentage || 0,
+                    activeFilename: state.activeFilename || 'Mengunduh di latar belakang...',
+                };
+                await this.reloadFromDisk().catch(() => {});
+                this._notifyDownloadListeners();
+            } else if (state.isDesired && !state.isRunning) {
+                // Desired flag persisted in Keystore: automatically resume headless download!
+                this._isDownloadingAll = true;
+                this._downloadProgress = {
+                    current: state.current || 0,
+                    total: state.total || 0,
+                    percentage: state.percentage || 0,
+                    activeFilename: 'Melanjutkan unduhan latar belakang...',
+                };
+                this._notifyDownloadListeners();
+                await NativeSyncService.startNativeDriveDownload().catch(() => {});
+            } else {
+                const finishedAt = Number(state.finishedAt) || 0;
+                if (this._isDownloadingAll || (finishedAt > 0 && finishedAt > this._lastHandledNativeFinishAt)) {
+                    this._lastHandledNativeFinishAt = finishedAt || Date.now();
+                    this._isDownloadingAll = false;
+                    this._downloadProgress = {
+                        current: state.current || 0,
+                        total: state.total || 0,
+                        percentage: state.percentage || 100,
+                        activeFilename: state.cancelled ? 'Dibatalkan' : 'Selesai',
+                    };
+                    await this.reloadFromDisk().catch(() => {});
+                    this._notifyDownloadListeners();
+                }
+            }
+        } catch (e) {}
+
+        return this.getDownloadProgress();
+    },
+
     cancelDownloadAll() {
         this._downloadCancelled = true;
+        this._isDownloadingAll = false;
+        this._downloadProgress = {
+            ...this._downloadProgress,
+            activeFilename: 'Dibatalkan',
+        };
+        try {
+            const { NativeSyncService } = require('./nativeSyncService');
+            if (NativeSyncService?.cancelNativeDriveDownload) {
+                NativeSyncService.cancelNativeDriveDownload().catch(() => {});
+            }
+        } catch (e) {}
+        this._notifyDownloadListeners();
     },
 
     /**
      * Download entire gallery, specific items, or album to private local vault for 100% offline instant access.
+     * On Android: delegates 100% to headless Native Kotlin VaultDriveDownloadEngine inside SyncForegroundService
+     * + WorkManager so leaving/exiting/swiping the app or locking the screen NEVER stops the download!
      */
     async downloadAllToLocal({ items = null, albumId = null, onProgress, onComplete, onError } = {}) {
+        this._ensureNativeDownloadBridge();
+
         if (this._isDownloadingAll) {
-            console.warn('[LocalVaultService] Download all already in progress');
+            if (onProgress || onComplete || onError) {
+                this._activeDownloadCallbacks.add({ onProgress, onComplete, onError });
+                onProgress && onProgress(this.getDownloadProgress());
+            }
+            console.log('[LocalVaultService] Attached callbacks to running background download');
             return;
         }
 
@@ -2469,6 +2672,7 @@ export const LocalVaultService = {
         this._downloadCancelled = false;
 
         let startedForeground = false;
+        let handedOffToNative = false;
         let NativeSyncService = null;
         try {
             NativeSyncService = require('./nativeSyncService').NativeSyncService;
@@ -2477,15 +2681,51 @@ export const LocalVaultService = {
         try {
             await this.init();
 
-            // 100% DECOUPLED DIRECT-TO-GOOGLE-DRIVE DOWNLOAD (ZERO gallery.bsmrlab.com API calls!)
+            // 100% DECOUPLED DIRECT-TO-GOOGLE-DRIVE DOWNLOAD (Ensure fresh OAuth token & folder ID are flushed to Keystore!)
             const { GoogleDriveDirectService } = require('./googleDriveDirectService');
-            const gToken = await GoogleDriveDirectService.getValidAccessToken();
+            let gToken = await GoogleDriveDirectService.getValidAccessToken();
+            if (!gToken) {
+                gToken = await GoogleDriveDirectService.syncCredentialsFromServer(true);
+            }
             if (!gToken) {
                 throw new Error('Akun Google Drive belum terhubung di HP. Silakan hubungkan Google Drive terlebih dahulu.');
             }
+            await GoogleDriveDirectService.ensureVaultFolder(gToken).catch(() => {});
 
-            // Start Android ForegroundService + PARTIAL_WAKE_LOCK so downloads keep running smoothly
-            // even when screen turns off, device locks, or app is minimized!
+            // ANDROID NATIVE IMMORTAL ENGINE PATH (Survives app exit, Back button, swipe-close & screen-off!)
+            if (NativeSyncService?.isNativeDriveDownloadAvailable && NativeSyncService.isNativeDriveDownloadAvailable()) {
+                const albumName = albumId ? String(albumId).replace(/^local_/i, '') : null;
+                const specificIds = Array.isArray(items) && items.length > 0
+                    ? items.map((it) => it?.drive_file_id || it?.id).filter(Boolean).map(String)
+                    : null;
+
+                this._lastNativeDiskReloadCount = 0;
+                this._downloadProgress = {
+                    current: 0,
+                    total: specificIds ? specificIds.length : 0,
+                    percentage: 1,
+                    activeFilename: 'Memulai layanan unduh latar belakang...',
+                };
+                if (onProgress || onComplete || onError) {
+                    this._activeDownloadCallbacks.add({ onProgress, onComplete, onError });
+                }
+                this._notifyDownloadListeners();
+                onProgress && onProgress(this.getDownloadProgress());
+
+                const launched = await NativeSyncService.startNativeDriveDownload({
+                    albumName,
+                    specificIds,
+                });
+                if (launched) {
+                    // Handed off 100% to native Kotlin ForegroundService + WorkManager!
+                    // Do NOT run JS loop or stopForegroundSync in finally.
+                    handedOffToNative = true;
+                    return;
+                }
+                this._activeDownloadCallbacks.clear();
+            }
+
+            // Fallback JS engine (non-Android platforms only)
             if (NativeSyncService?.startForegroundSync) {
                 try {
                     await NativeSyncService.startForegroundSync(
@@ -2649,14 +2889,18 @@ export const LocalVaultService = {
             return;
         } catch (err) {
             this._isDownloadingAll = false;
+            this._activeDownloadCallbacks.clear();
+            this._notifyDownloadListeners();
             console.error('[LocalVaultService] Download all error:', err);
             onError && onError(err);
         } finally {
-            this._isDownloadingAll = false;
-            if (startedForeground && NativeSyncService?.stopForegroundSync) {
-                try {
-                    await NativeSyncService.stopForegroundSync();
-                } catch (stopErr) { }
+            if (!handedOffToNative) {
+                this._isDownloadingAll = false;
+                if (startedForeground && NativeSyncService?.stopForegroundSync) {
+                    try {
+                        await NativeSyncService.stopForegroundSync();
+                    } catch (stopErr) { }
+                }
             }
         }
     },
