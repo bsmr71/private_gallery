@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
     View,
     Text,
@@ -33,6 +33,78 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
     });
     const [mergingKey, setMergingKey] = useState(null);
     const [mergingAll, setMergingAll] = useState(false);
+    const [mergeProgress, setMergeProgress] = useState({
+        active: false,
+        current: 0,
+        total: 0,
+        percentage: 0,
+        activeFilename: '',
+        label: '',
+        canCancel: false,
+    });
+    const cancelMergeRef = useRef(false);
+
+    const formatBytesLocal = (b) => {
+        if (!b || b <= 0) return '0 B';
+        if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+        if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+        return `${(b / 1024).toFixed(1)} KB`;
+    };
+
+    // Immediately remove a merged group (or a single deleted copy) from UI state without waiting for full rescan
+    const removeGroupFromState = useCallback((groupKey) => {
+        setDuplicateData((prev) => {
+            const nextGroups = (prev.groups || []).filter((g) => g.group_key !== groupKey);
+            const nextCopies = nextGroups.reduce((acc, g) => acc + Math.max(0, (g.items?.length || 1) - 1), 0);
+            const nextWasted = nextGroups.reduce((acc, g) => acc + (Number(g.wasted_bytes) || 0), 0);
+            return {
+                ...prev,
+                duplicate_groups_count: nextGroups.length,
+                total_duplicate_copies: nextCopies,
+                total_wasted_bytes: nextWasted,
+                formatted_total_wasted: formatBytesLocal(nextWasted),
+                groups: nextGroups,
+            };
+        });
+    }, []);
+
+    const removeSingleCopyFromState = useCallback((groupKey, copyId) => {
+        setDuplicateData((prev) => {
+            const nextGroups = [];
+            for (const g of prev.groups || []) {
+                if (g.group_key !== groupKey) {
+                    nextGroups.push(g);
+                    continue;
+                }
+                const remainingItems = (g.items || []).filter((it) => it.id !== copyId);
+                if (remainingItems.length >= 2) {
+                    const updatedItems = remainingItems.map((it, idx) => ({
+                        ...it,
+                        is_keeper: idx === 0,
+                    }));
+                    const wasted = updatedItems.slice(1).reduce((acc, it) => acc + (Number(it.size) || 0), 0);
+                    nextGroups.push({
+                        ...g,
+                        keeper_id: updatedItems[0].id,
+                        copy_count: updatedItems.length,
+                        items: updatedItems,
+                        wasted_bytes: wasted,
+                        formatted_wasted: formatBytesLocal(wasted),
+                    });
+                }
+            }
+            const nextCopies = nextGroups.reduce((acc, g) => acc + Math.max(0, (g.items?.length || 1) - 1), 0);
+            const nextWasted = nextGroups.reduce((acc, g) => acc + (Number(g.wasted_bytes) || 0), 0);
+            return {
+                ...prev,
+                duplicate_groups_count: nextGroups.length,
+                total_duplicate_copies: nextCopies,
+                total_wasted_bytes: nextWasted,
+                formatted_total_wasted: formatBytesLocal(nextWasted),
+                groups: nextGroups,
+            };
+        });
+    }, []);
 
     const loadDuplicates = useCallback(async (isRefresh = false) => {
         try {
@@ -57,6 +129,7 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
     }, [visible, loadDuplicates]);
 
     const handleMergeGroup = (group) => {
+        if (mergingAll || mergingKey) return;
         const copyCount = group.items.length;
         const deleteCount = copyCount - 1;
 
@@ -70,18 +143,39 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                     style: 'default',
                     onPress: async () => {
                         setMergingKey(group.group_key);
+                        const duplicates = group.items.filter((m) => m.id !== group.keeper_id);
+                        setMergeProgress({
+                            active: true,
+                            current: 0,
+                            total: duplicates.length,
+                            percentage: 5,
+                            activeFilename: group.filename || 'Menghapus salinan ganda...',
+                            label: 'Menggabungkan Salinan...',
+                            canCancel: false,
+                        });
                         try {
-                            const duplicates = group.items.filter((m) => m.id !== group.keeper_id);
+                            let done = 0;
                             for (const dup of duplicates) {
                                 await LocalVaultService.deleteDuplicateCopy(dup, group);
+                                done++;
+                                setMergeProgress({
+                                    active: true,
+                                    current: done,
+                                    total: duplicates.length,
+                                    percentage: Math.round((done / Math.max(1, duplicates.length)) * 100),
+                                    activeFilename: dup.original_filename || dup.title || group.filename,
+                                    label: 'Menggabungkan Salinan...',
+                                    canCancel: false,
+                                });
                             }
-                            Alert.alert('Berhasil Digabungkan', `${duplicates.length} salinan ganda dihapus dari HP & Google Drive.\nRuang hemat: ${group.formatted_wasted}`);
-                            loadDuplicates(true);
+                            // Immediately remove merged group card from UI!
+                            removeGroupFromState(group.group_key);
                             onDuplicatesMerged && onDuplicatesMerged();
                         } catch (err) {
                             Alert.alert('Gagal Menggabungkan', err.message || 'Terjadi kendala saat menggabungkan salinan');
                         } finally {
                             setMergingKey(null);
+                            setMergeProgress((prev) => ({ ...prev, active: false }));
                         }
                     },
                 },
@@ -91,7 +185,7 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
 
     const handleMergeAll = () => {
         const totalCopies = duplicateData.total_duplicate_copies;
-        if (totalCopies === 0) return;
+        if (totalCopies === 0 || mergingAll) return;
 
         Alert.alert(
             `Gabungkan Semua ${duplicateData.duplicate_groups_count} Kelompok Duplikat?`,
@@ -102,23 +196,67 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                     text: 'Gabungkan Semua',
                     style: 'destructive',
                     onPress: async () => {
+                        cancelMergeRef.current = false;
                         setMergingAll(true);
+                        const groupsSnapshot = [...(duplicateData.groups || [])];
+                        const totalToDelete = groupsSnapshot.reduce(
+                            (acc, g) => acc + Math.max(0, (g.items?.length || 1) - 1),
+                            0
+                        );
+                        setMergeProgress({
+                            active: true,
+                            current: 0,
+                            total: totalToDelete,
+                            percentage: 1,
+                            activeFilename: 'Memulai penggabungan duplikat...',
+                            label: 'Menggabungkan Semua Duplikat...',
+                            canCancel: true,
+                        });
+                        let removed = 0;
+                        let mergedGroups = 0;
                         try {
-                            let removed = 0;
-                            for (const group of duplicateData.groups || []) {
+                            for (const group of groupsSnapshot) {
+                                if (cancelMergeRef.current) break;
+                                setMergingKey(group.group_key);
                                 const duplicates = (group.items || []).filter((m) => m.id !== group.keeper_id);
+                                let groupFailed = false;
                                 for (const dup of duplicates) {
-                                    await LocalVaultService.deleteDuplicateCopy(dup, group);
-                                    removed++;
+                                    if (cancelMergeRef.current) break;
+                                    try {
+                                        await LocalVaultService.deleteDuplicateCopy(dup, group);
+                                        removed++;
+                                    } catch (e) {
+                                        groupFailed = true;
+                                    }
+                                    const pct = Math.min(100, Math.round((removed / Math.max(1, totalToDelete)) * 100));
+                                    setMergeProgress({
+                                        active: true,
+                                        current: removed,
+                                        total: totalToDelete,
+                                        percentage: pct,
+                                        activeFilename: dup.original_filename || dup.title || group.filename,
+                                        label: 'Menggabungkan Semua Duplikat...',
+                                        canCancel: true,
+                                    });
+                                }
+                                if (!cancelMergeRef.current && !groupFailed) {
+                                    // Card vanishes IMMEDIATELY as soon as this group is merged!
+                                    removeGroupFromState(group.group_key);
+                                    mergedGroups++;
                                 }
                             }
-                            Alert.alert('Pembersihan Selesai', `${removed} file salinan ganda dibersihkan.\nTotal ruang dihemat: ${duplicateData.formatted_total_wasted}`);
-                            loadDuplicates(true);
                             onDuplicatesMerged && onDuplicatesMerged();
+                            if (cancelMergeRef.current) {
+                                Alert.alert('Penggabungan Dihentikan', `${removed} salinan ganda dari ${mergedGroups} kelompok sudah berhasil digabungkan.`);
+                            } else {
+                                Alert.alert('Pembersihan Selesai ⚡', `${removed} file salinan ganda dari ${mergedGroups} kelompok berhasil dibersihkan!`);
+                            }
                         } catch (err) {
                             Alert.alert('Gagal', err.message || 'Terjadi kendala saat menggabungkan semua duplikat');
                         } finally {
+                            setMergingKey(null);
                             setMergingAll(false);
+                            setMergeProgress((prev) => ({ ...prev, active: false }));
                         }
                     },
                 },
@@ -127,6 +265,7 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
     };
 
     const handleDeleteSingle = (item, group) => {
+        if (mergingAll || mergingKey) return;
         Alert.alert(
             'Hapus Salinan Ini?',
             `Hapus salinan "${item.title || item.original_filename}" (${item.source_label || 'Duplikat'})? Foto utama lainnya tetap aman tersimpan.`,
@@ -136,12 +275,35 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                     text: 'Hapus Salinan',
                     style: 'destructive',
                     onPress: async () => {
+                        setMergingKey(group.group_key);
+                        setMergeProgress({
+                            active: true,
+                            current: 0,
+                            total: 1,
+                            percentage: 35,
+                            activeFilename: item.original_filename || item.title || 'Menghapus salinan...',
+                            label: 'Menghapus Salinan...',
+                            canCancel: false,
+                        });
                         try {
                             await LocalVaultService.deleteDuplicateCopy(item, group);
-                            loadDuplicates(true);
+                            setMergeProgress({
+                                active: true,
+                                current: 1,
+                                total: 1,
+                                percentage: 100,
+                                activeFilename: 'Selesai',
+                                label: 'Menghapus Salinan...',
+                                canCancel: false,
+                            });
+                            // Immediately remove card (or whole group if only 1 copy remains)!
+                            removeSingleCopyFromState(group.group_key, item.id);
                             onDuplicatesMerged && onDuplicatesMerged();
                         } catch (err) {
                             Alert.alert('Gagal', err.message || 'Tidak dapat menghapus salinan');
+                        } finally {
+                            setMergingKey(null);
+                            setMergeProgress((prev) => ({ ...prev, active: false }));
                         }
                     },
                 },
@@ -195,6 +357,45 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                         <View style={{ width: 44 }} />
                     )}
                 </View>
+
+                {/* Live Merge Progress Bar Banner */}
+                {mergeProgress.active && (
+                    <View style={styles.progressBanner}>
+                        <View style={styles.progressHeaderRow}>
+                            <View style={styles.progressLeft}>
+                                <ActivityIndicator size="small" color="#30D158" style={{ marginRight: 8 }} />
+                                <Text style={styles.progressTitle} numberOfLines={1}>
+                                    {mergeProgress.label || 'Menggabungkan Duplikat...'}
+                                </Text>
+                            </View>
+                            <Text style={styles.progressPercent}>{mergeProgress.percentage}%</Text>
+                        </View>
+
+                        <View style={styles.progressBarTrack}>
+                            <View
+                                style={[
+                                    styles.progressBarFill,
+                                    { width: `${Math.min(100, Math.max(2, mergeProgress.percentage || 0))}%` },
+                                ]}
+                            />
+                        </View>
+
+                        <View style={styles.progressFooterRow}>
+                            <Text style={styles.progressSubText} numberOfLines={1}>
+                                {mergeProgress.current} / {mergeProgress.total} salinan • {mergeProgress.activeFilename}
+                            </Text>
+                            {mergeProgress.canCancel && (
+                                <TouchableOpacity
+                                    style={styles.cancelMergeBtn}
+                                    onPress={() => { cancelMergeRef.current = true; }}
+                                    activeOpacity={0.7}
+                                >
+                                    <Text style={styles.cancelMergeBtnText}>Hentikan</Text>
+                                </TouchableOpacity>
+                            )}
+                        </View>
+                    </View>
+                )}
 
                 {loading ? (
                     <View style={styles.centerContainer}>
@@ -370,6 +571,72 @@ const styles = StyleSheet.create({
     mergeAllBtnText: {
         color: '#0A84FF',
         fontSize: 13,
+        fontWeight: '600',
+    },
+    progressBanner: {
+        backgroundColor: '#161618',
+        marginHorizontal: 16,
+        marginTop: 12,
+        padding: 14,
+        borderRadius: 14,
+        borderWidth: 1,
+        borderColor: 'rgba(48, 209, 88, 0.35)',
+    },
+    progressHeaderRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        marginBottom: 8,
+    },
+    progressLeft: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        flex: 1,
+        marginRight: 8,
+    },
+    progressTitle: {
+        color: '#ffffff',
+        fontSize: 13,
+        fontWeight: '600',
+        flex: 1,
+    },
+    progressPercent: {
+        color: '#30D158',
+        fontSize: 13,
+        fontWeight: '700',
+    },
+    progressBarTrack: {
+        height: 6,
+        backgroundColor: 'rgba(255, 255, 255, 0.12)',
+        borderRadius: 3,
+        overflow: 'hidden',
+        marginBottom: 8,
+    },
+    progressBarFill: {
+        height: '100%',
+        backgroundColor: '#30D158',
+        borderRadius: 3,
+    },
+    progressFooterRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+    },
+    progressSubText: {
+        color: '#8E8E93',
+        fontSize: 11,
+        flex: 1,
+        marginRight: 8,
+    },
+    cancelMergeBtn: {
+        backgroundColor: 'rgba(255, 69, 58, 0.18)',
+        paddingHorizontal: 10,
+        paddingVertical: 4,
+        borderRadius: 10,
+    },
+    cancelMergeBtnText: {
+        color: '#FF453A',
+        fontSize: 11,
         fontWeight: '600',
     },
     centerContainer: {
