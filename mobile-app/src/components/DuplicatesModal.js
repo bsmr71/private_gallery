@@ -73,7 +73,7 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                         try {
                             const duplicates = group.items.filter((m) => m.id !== group.keeper_id);
                             for (const dup of duplicates) {
-                                await LocalVaultService.deleteLocalMedia(dup, { deleteFromDrive: true });
+                                await LocalVaultService.deleteDuplicateCopy(dup, group);
                             }
                             Alert.alert('Berhasil Digabungkan', `${duplicates.length} salinan ganda dihapus dari HP & Google Drive.\nRuang hemat: ${group.formatted_wasted}`);
                             loadDuplicates(true);
@@ -108,7 +108,7 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                             for (const group of duplicateData.groups || []) {
                                 const duplicates = (group.items || []).filter((m) => m.id !== group.keeper_id);
                                 for (const dup of duplicates) {
-                                    await LocalVaultService.deleteLocalMedia(dup, { deleteFromDrive: true });
+                                    await LocalVaultService.deleteDuplicateCopy(dup, group);
                                     removed++;
                                 }
                             }
@@ -126,10 +126,10 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
         );
     };
 
-    const handleDeleteSingle = (item) => {
+    const handleDeleteSingle = (item, group) => {
         Alert.alert(
             'Hapus Salinan Ini?',
-            `Apakah Anda yakin ingin menghapus salinan "${item.title || item.original_filename}" dari Google Drive?`,
+            `Hapus salinan "${item.title || item.original_filename}" (${item.source_label || 'Duplikat'})? Foto utama lainnya tetap aman tersimpan.`,
             [
                 { text: 'Batal', style: 'cancel' },
                 {
@@ -137,7 +137,7 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                     style: 'destructive',
                     onPress: async () => {
                         try {
-                            await LocalVaultService.deleteLocalMedia(item, { deleteFromDrive: true });
+                            await LocalVaultService.deleteDuplicateCopy(item, group);
                             loadDuplicates(true);
                             onDuplicatesMerged && onDuplicatesMerged();
                         } catch (err) {
@@ -266,6 +266,7 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                                                 <View style={styles.thumbWrapper}>
                                                     <SecureImage
                                                         source={copyItem.thumbnail_url || copyItem.stream_url}
+                                                        mediaId={copyItem.parent_item || copyItem}
                                                         style={styles.copyThumb}
                                                         resizeMode="cover"
                                                     />
@@ -298,10 +299,16 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                                                         </Text>
                                                     )}
 
-                                                    {!copyItem.is_keeper && (
+                                                    {copyItem.source_label ? (
+                                                        <Text style={[styles.copyAlbum, { color: copyItem.is_keeper ? '#30D158' : '#FF9F0A' }]} numberOfLines={1}>
+                                                            {copyItem.source_label}
+                                                        </Text>
+                                                    ) : null}
+
+                                                    {group.items.length > 1 && (
                                                         <TouchableOpacity
                                                             style={styles.deleteSingleBtn}
-                                                            onPress={() => handleDeleteSingle(copyItem)}
+                                                            onPress={() => handleDeleteSingle(copyItem, group)}
                                                             activeOpacity={0.7}
                                                         >
                                                             <SFSymbol name="trash" size={12} color="#FF453A" style={{ marginRight: 4 }} />

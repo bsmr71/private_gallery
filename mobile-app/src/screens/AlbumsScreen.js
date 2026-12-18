@@ -103,6 +103,23 @@ export default function AlbumsScreen({ navigation }) {
         }
     }, [isDecoy, fetchAlbums, fetchDuplicateCount]);
 
+    // Live-update album covers & Duplicates badge whenever local vault or duplicateCopies changes!
+    useEffect(() => {
+        if (isDecoy) return;
+        let timer = null;
+        const unsub = LocalVaultService.subscribe(() => {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => {
+                fetchAlbums();
+                fetchDuplicateCount();
+            }, 300);
+        });
+        return () => {
+            if (timer) clearTimeout(timer);
+            unsub && unsub();
+        };
+    }, [isDecoy, fetchAlbums, fetchDuplicateCount]);
+
     const onRefresh = () => {
         setRefreshing(true);
         fetchAlbums();

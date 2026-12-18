@@ -1018,12 +1018,30 @@ export const LocalVaultService = {
 
                     const existingDisk = byUri.get(mem.localUri) || (mem.sha256 ? bySha.get(mem.sha256) : null);
                     if (existingDisk) {
-                        const aliasSet = new Set([
-                            ...(Array.isArray(existingDisk.aliasDriveIds) ? existingDisk.aliasDriveIds : []),
-                            ...(Array.isArray(mem.aliasDriveIds) ? mem.aliasDriveIds : []),
-                            existingDisk.driveFileId,
-                            mem.driveFileId,
-                        ].filter(Boolean).map(String));
+                        const memMutatedNewer = (mem._dupMutatedAt || 0) > (existingDisk._dupMutatedAt || 0);
+                        const aliasSet = memMutatedNewer
+                            ? new Set((Array.isArray(mem.aliasDriveIds) ? mem.aliasDriveIds : []).filter(Boolean).map(String))
+                            : new Set([
+                                ...(Array.isArray(existingDisk.aliasDriveIds) ? existingDisk.aliasDriveIds : []),
+                                ...(Array.isArray(mem.aliasDriveIds) ? mem.aliasDriveIds : []),
+                                existingDisk.driveFileId,
+                                mem.driveFileId,
+                            ].filter(Boolean).map(String));
+
+                        const dupMap = new Map();
+                        const addDupList = (arr) => {
+                            if (!Array.isArray(arr)) return;
+                            for (const r of arr) {
+                                if (r && r.id) dupMap.set(String(r.id), r);
+                            }
+                        };
+                        if (memMutatedNewer) {
+                            addDupList(mem.duplicateCopies);
+                        } else {
+                            addDupList(existingDisk.duplicateCopies);
+                            addDupList(mem.duplicateCopies);
+                        }
+
                         const merged = {
                             ...existingDisk,
                             ...mem,
@@ -1031,7 +1049,9 @@ export const LocalVaultService = {
                             thumbDriveId: mem.thumbDriveId || existingDisk.thumbDriveId || null,
                             metaDriveId: mem.metaDriveId || existingDisk.metaDriveId || null,
                             localThumbUri: mem.localThumbUri || existingDisk.localThumbUri || null,
-                            ...(aliasSet.size > 0 ? { aliasDriveIds: Array.from(aliasSet) } : {}),
+                            aliasDriveIds: Array.from(aliasSet),
+                            duplicateCopies: Array.from(dupMap.values()),
+                            _dupMutatedAt: Math.max(mem._dupMutatedAt || 0, existingDisk._dupMutatedAt || 0),
                         };
                         if (merged.driveFileId) {
                             merged.pendingBackup = false;
@@ -1136,6 +1156,11 @@ export const LocalVaultService = {
 
             seenLocalUris.add(entry.localUri);
             if (entry.driveFileId) seenDriveIds.add(String(entry.driveFileId));
+            if (Array.isArray(entry.aliasDriveIds)) {
+                for (const aid of entry.aliasDriveIds) {
+                    if (aid) seenDriveIds.add(String(aid));
+                }
+            }
             if (entry.sha256) seenSha256.add(entry.sha256);
 
             const itemData = entry.itemData || {};
@@ -1383,14 +1408,29 @@ export const LocalVaultService = {
                 if (encRes.plaintextSize > 0) originalPlainSize = encRes.plaintextSize;
                 isEncrypted = true;
 
-                // Deduplication guard: if an identical SHA-256 already exists in local vault, avoid creating duplicate!
+                // Deduplication guard: if an identical SHA-256 already exists in local vault, keep main gallery 100% single
+                // and record the duplicate entry into duplicateCopies so user can review & delete in Utilitas -> Duplikat!
                 if (computedSha256 && !extraMeta.allowDuplicate) {
                     const existingDup = this.findBySha256(computedSha256);
                     if (existingDup && existingDup.localUri && existingDup.localUri !== finalTargetUri) {
                         const existingInfo = await FileSystemLegacy.getInfoAsync(existingDup.localUri);
                         if (existingInfo.exists) {
                             try { await FileSystemLegacy.deleteAsync(finalTargetUri, { idempotent: true }); } catch (e) { }
-                            console.log(`[LocalVaultService] Deduplicated identical file (${originalFilename}) -> existing ${existingDup.mediaId}`);
+                            const prevDups = Array.isArray(existingDup.duplicateCopies) ? existingDup.duplicateCopies : [];
+                            existingDup.duplicateCopies = [
+                                ...prevDups,
+                                {
+                                    id: `dup_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                                    filename: originalFilename || safeName,
+                                    albumName: extraMeta.albumName || null,
+                                    size: originalPlainSize || existingDup.size || 0,
+                                    detectedAt: new Date().toISOString(),
+                                    source: 'upload',
+                                },
+                            ];
+                            localFilesMap.set(String(existingDup.mediaId), existingDup);
+                            await this._persistIndex();
+                            console.log(`[LocalVaultService] Routed identical upload (${originalFilename}) to Duplicates utility -> existing ${existingDup.mediaId}`);
                             return existingDup.localUri;
                         }
                     }
@@ -2352,22 +2392,15 @@ export const LocalVaultService = {
     },
 
     /**
-     * 100% Offline local duplicate detector using SHA-256 (or exact size + normalized filename fallback).
+     * 100% Offline comprehensive duplicate detector across:
+     * 1) Multiple Google Drive copies mapping to the exact same SHA-256 (aliasDriveIds),
+     * 2) Identical photos newly inserted into Vault folder / uploaded (duplicateCopies),
+     * 3) Separate local/Drive catalog entries sharing identical SHA-256 or exact size + normalized filename.
+     * Main gallery ALWAYS stays 100% single (zero double); all duplicate copies appear cleanly here so user can delete any copy!
      */
     async findLocalDuplicates() {
         await this.init();
-        const items = await this.getOfflineMediaCatalog({ includeHidden: false });
-        const byKey = new Map();
-
-        for (const it of items) {
-            const normName = String(it.original_filename || it.title || '').replace(/\.enc$/i, '').toLowerCase().trim();
-            const key = it.sha256
-                ? `sha:${it.sha256}`
-                : (it.size > 0 && normName ? `sig:${it.size}_${normName}` : null);
-            if (!key) continue;
-            if (!byKey.has(key)) byKey.set(key, []);
-            byKey.get(key).push(it);
-        }
+        await this.reloadFromDisk().catch(() => {});
 
         const formatBytes = (b) => {
             if (!b || b <= 0) return '0 B';
@@ -2375,29 +2408,170 @@ export const LocalVaultService = {
             if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
             return `${(b / 1024).toFixed(1)} KB`;
         };
+        const fmtDate = (isoOrMs) => {
+            if (!isoOrMs) return '';
+            const d = new Date(isoOrMs);
+            if (Number.isNaN(d.getTime())) return String(isoOrMs).slice(0, 10);
+            return d.toISOString().slice(0, 10);
+        };
 
         const groups = [];
+        const coveredDriveIds = new Set();
+        const coveredLocalUris = new Set();
         let totalCopies = 0;
         let totalWasted = 0;
 
-        for (const [groupKey, groupItems] of byKey.entries()) {
-            if (groupItems.length < 2) continue;
-            // Prefer keeping backed-up + local item as primary keeper
-            groupItems.sort((a, b) => {
+        // 1. Inspect every unique local vault entry for Drive alias duplicates & newly-inserted duplicateCopies
+        const seenUris = new Set();
+        for (const rawEntry of localFilesMap.values()) {
+            const entry = sanitizeVaultEntry(rawEntry);
+            if (!entry || !entry.localUri || seenUris.has(entry.localUri)) continue;
+            seenUris.add(entry.localUri);
+
+            const primaryDriveId = cleanStr(entry.driveFileId);
+            const extraDriveIds = (Array.isArray(entry.aliasDriveIds) ? entry.aliasDriveIds : [])
+                .map((x) => cleanStr(x))
+                .filter((id) => id && id !== primaryDriveId);
+            const dupRecords = (Array.isArray(entry.duplicateCopies) ? entry.duplicateCopies : [])
+                .filter((r) => r && r.id);
+
+            if (extraDriveIds.length === 0 && dupRecords.length === 0) continue;
+
+            coveredLocalUris.add(entry.localUri);
+            if (primaryDriveId) coveredDriveIds.add(primaryDriveId);
+            extraDriveIds.forEach((id) => coveredDriveIds.add(id));
+
+            const isVideo = Boolean(
+                (entry.mimeType && entry.mimeType.includes('video')) ||
+                (entry.filename && entry.filename.match(/\.(mp4|mov|m4v|3gp|webm|mkv|avi)(\.enc)?$/i))
+            );
+            const thumbUrl = (entry.localThumbUri && !entry.localThumbUri.endsWith('.enc'))
+                ? entry.localThumbUri
+                : (entry.itemData?.thumbnail_url || null);
+            const displayFilename = (entry.filename || entry.itemData?.original_filename || entry.mediaId).replace(/\.enc$/i, '');
+            const fileSize = Number(entry.size) || Number(entry.itemData?.size) || 0;
+
+            const keeperItem = {
+                id: String(entry.mediaId),
+                parent_media_id: String(entry.mediaId),
+                drive_file_id: primaryDriveId,
+                title: entry.itemData?.title || displayFilename,
+                original_filename: displayFilename,
+                type: isVideo ? 'video' : 'image',
+                size: fileSize,
+                thumbnail_url: thumbUrl,
+                album_name: entry.albumName || entry.itemData?.album_name || null,
+                created_at: entry.itemData?.created_at || new Date(entry.capturedAt || entry.cachedAt || Date.now()).toISOString(),
+                formatted_date: fmtDate(entry.itemData?.created_at || entry.capturedAt || entry.cachedAt),
+                is_keeper: true,
+                is_locally_cached: true,
+                source_label: primaryDriveId ? 'Utama • HP & Drive' : 'Utama • Di HP',
+            };
+
+            const groupItems = [keeperItem];
+
+            for (const aliasId of extraDriveIds) {
+                const catMeta = inMemoryCatalogMap.get(aliasId) || {};
+                groupItems.push({
+                    id: `alias_${aliasId}`,
+                    parent_media_id: String(entry.mediaId),
+                    parent_item: keeperItem,
+                    drive_file_id: aliasId,
+                    alias_drive_id: aliasId,
+                    is_drive_alias: true,
+                    title: catMeta.title || displayFilename,
+                    original_filename: (catMeta.original_filename || displayFilename).replace(/\.enc$/i, ''),
+                    type: isVideo ? 'video' : 'image',
+                    size: Number(catMeta.size) || fileSize,
+                    thumbnail_url: thumbUrl || catMeta.thumbnail_url || null,
+                    album_name: catMeta.album_name || entry.albumName || null,
+                    created_at: catMeta.created_at || keeperItem.created_at,
+                    formatted_date: fmtDate(catMeta.created_at || keeperItem.created_at),
+                    is_keeper: false,
+                    is_locally_cached: false,
+                    source_label: 'Salinan di Google Drive',
+                });
+            }
+
+            for (const rec of dupRecords) {
+                groupItems.push({
+                    id: String(rec.id),
+                    parent_media_id: String(entry.mediaId),
+                    parent_item: keeperItem,
+                    dup_record_id: String(rec.id),
+                    is_local_dup_record: true,
+                    title: rec.filename || displayFilename,
+                    original_filename: String(rec.filename || displayFilename).replace(/\.enc$/i, ''),
+                    type: isVideo ? 'video' : 'image',
+                    size: Number(rec.size) || fileSize,
+                    thumbnail_url: thumbUrl,
+                    album_name: rec.albumName || null,
+                    created_at: rec.detectedAt || new Date().toISOString(),
+                    formatted_date: fmtDate(rec.detectedAt),
+                    is_keeper: false,
+                    is_locally_cached: true,
+                    source_label: rec.source === 'folder_vault' ? 'Salinan Baru (Folder Vault)' : 'Salinan Baru (Unggahan)',
+                });
+            }
+
+            const extraCount = groupItems.length - 1;
+            const wasted = extraDriveIds.length * fileSize;
+            totalCopies += extraCount;
+            totalWasted += wasted;
+
+            groups.push({
+                group_key: `entry_${entry.mediaId}`,
+                filename: displayFilename,
+                copy_count: groupItems.length,
+                formatted_size: formatBytes(fileSize),
+                keeper_id: keeperItem.id,
+                items: groupItems,
+                wasted_bytes: wasted,
+                formatted_wasted: wasted > 0 ? formatBytes(wasted) : '0 B (Sudah Dicegah)',
+            });
+        }
+
+        // 2. Also scan Drive catalog items not yet merged into local entries for identical size + normalized filename
+        const bySig = new Map();
+        const catalogAll = await this.getOfflineMediaCatalog({ includeHidden: false });
+        for (const it of catalogAll) {
+            if (it.drive_file_id && coveredDriveIds.has(String(it.drive_file_id))) continue;
+            const normName = String(it.original_filename || it.title || '').replace(/\.enc$/i, '').toLowerCase().trim();
+            const key = it.sha256
+                ? `sha:${it.sha256}`
+                : (it.size > 0 && normName ? `sig:${it.size}_${normName}` : null);
+            if (!key) continue;
+            if (!bySig.has(key)) bySig.set(key, []);
+            bySig.get(key).push(it);
+        }
+
+        for (const [groupKey, groupItemsRaw] of bySig.entries()) {
+            if (groupItemsRaw.length < 2) continue;
+            groupItemsRaw.sort((a, b) => {
                 const scoreA = (a.drive_file_id ? 2 : 0) + (a.is_locally_cached ? 1 : 0);
                 const scoreB = (b.drive_file_id ? 2 : 0) + (b.is_locally_cached ? 1 : 0);
                 return scoreB - scoreA;
             });
-            const keeper = groupItems[0];
-            const extraCount = groupItems.length - 1;
-            const wasted = groupItems.slice(1).reduce((acc, it) => acc + (Number(it.size) || 0), 0);
+            const keeper = groupItemsRaw[0];
+            const mappedItems = groupItemsRaw.map((it, idx) => ({
+                ...it,
+                is_keeper: idx === 0,
+                formatted_date: it.formatted_date || fmtDate(it.created_at),
+                source_label: idx === 0 ? 'Utama' : (it.is_locally_cached ? 'Salinan Lokal' : 'Salinan di Google Drive'),
+            }));
+            const extraCount = mappedItems.length - 1;
+            const fileSize = Number(keeper.size) || 0;
+            const wasted = mappedItems.slice(1).reduce((acc, it) => acc + (Number(it.size) || 0), 0);
             totalCopies += extraCount;
             totalWasted += wasted;
 
             groups.push({
                 group_key: groupKey,
+                filename: String(keeper.original_filename || keeper.title || 'Media').replace(/\.enc$/i, ''),
+                copy_count: mappedItems.length,
+                formatted_size: formatBytes(fileSize),
                 keeper_id: keeper.id,
-                items: groupItems,
+                items: mappedItems,
                 wasted_bytes: wasted,
                 formatted_wasted: formatBytes(wasted),
             });
@@ -2411,6 +2585,107 @@ export const LocalVaultService = {
             formatted_total_wasted: formatBytes(totalWasted),
             groups,
         };
+    },
+
+    /**
+     * Safely delete ONE chosen copy from a duplicate group ("bisa dihapus salah satunya")
+     * without ever accidentally destroying the remaining kept photo!
+     */
+    async deleteDuplicateCopy(copyItem, group = null) {
+        if (!copyItem) return false;
+        await this.init();
+
+        // Case A: Newly-inserted duplicate record (already deduplicated on disk -> just remove the duplicate log record!)
+        if (copyItem.is_local_dup_record && copyItem.parent_media_id) {
+            const entry = this._resolveEntry(copyItem.parent_media_id);
+            if (entry) {
+                entry.duplicateCopies = (Array.isArray(entry.duplicateCopies) ? entry.duplicateCopies : [])
+                    .filter((r) => String(r?.id) !== String(copyItem.dup_record_id || copyItem.id));
+                entry._dupMutatedAt = Date.now();
+                localFilesMap.set(String(entry.mediaId), entry);
+                await this._persistIndex();
+                notifyListeners();
+            }
+            return true;
+        }
+
+        // Case B: Extra Google Drive copy sharing the same SHA-256 (aliasDriveId) -> delete ONLY that Drive file!
+        if (copyItem.is_drive_alias && copyItem.alias_drive_id && copyItem.parent_media_id) {
+            const aliasId = String(copyItem.alias_drive_id);
+            try {
+                const { GoogleDriveDirectService } = require('./googleDriveDirectService');
+                await GoogleDriveDirectService.deleteMediaFilesOnDrive({
+                    driveFileId: aliasId,
+                    originalFilename: copyItem.original_filename || null,
+                });
+            } catch (gdErr) {
+                console.warn('[LocalVaultService] Delete alias Drive file warning:', gdErr?.message || gdErr);
+            }
+
+            const entry = this._resolveEntry(copyItem.parent_media_id);
+            if (entry) {
+                entry.aliasDriveIds = (Array.isArray(entry.aliasDriveIds) ? entry.aliasDriveIds : [])
+                    .filter((id) => String(id) !== aliasId);
+                entry._dupMutatedAt = Date.now();
+                localFilesMap.set(String(entry.mediaId), entry);
+                await this._persistIndex();
+            }
+            await this._removeIdsFromCatalogFile(new Set([aliasId]));
+            notifyListeners();
+            return true;
+        }
+
+        // Case C: User chose to delete the PRIMARY keeper card while another Drive alias copy exists ->
+        // delete the old primary Drive ID and seamlessly promote the remaining Drive copy to primary (local .enc stays intact!)
+        if (copyItem.is_keeper && copyItem.parent_media_id && group && Array.isArray(group.items)) {
+            const remainingAlias = group.items.find((it) => it.is_drive_alias && it.alias_drive_id);
+            const remainingLocalDup = group.items.find((it) => it.is_local_dup_record && it.dup_record_id);
+            const entry = this._resolveEntry(copyItem.parent_media_id);
+            if (entry && remainingAlias) {
+                const oldPrimaryDriveId = cleanStr(entry.driveFileId);
+                const newPrimaryDriveId = String(remainingAlias.alias_drive_id);
+                if (oldPrimaryDriveId) {
+                    try {
+                        const { GoogleDriveDirectService } = require('./googleDriveDirectService');
+                        await GoogleDriveDirectService.deleteMediaFilesOnDrive({
+                            driveFileId: oldPrimaryDriveId,
+                            originalFilename: entry.filename || null,
+                        });
+                    } catch (e) {}
+                    await this._removeIdsFromCatalogFile(new Set([oldPrimaryDriveId]));
+                }
+                entry.driveFileId = newPrimaryDriveId;
+                entry.aliasDriveIds = (Array.isArray(entry.aliasDriveIds) ? entry.aliasDriveIds : [])
+                    .filter((id) => String(id) !== oldPrimaryDriveId && String(id) !== newPrimaryDriveId);
+                entry._dupMutatedAt = Date.now();
+                if (entry.itemData) {
+                    entry.itemData.drive_file_id = newPrimaryDriveId;
+                }
+                localFilesMap.set(String(entry.mediaId), entry);
+                localFilesMap.set(newPrimaryDriveId, entry);
+                await this._persistIndex();
+                notifyListeners();
+                return true;
+            }
+            if (entry && remainingLocalDup) {
+                // Swap title/metadata to the newly inserted copy & clear the duplicate record!
+                entry.filename = remainingLocalDup.original_filename || entry.filename;
+                if (entry.itemData) {
+                    entry.itemData.title = remainingLocalDup.title || entry.itemData.title;
+                    entry.itemData.original_filename = remainingLocalDup.original_filename || entry.itemData.original_filename;
+                }
+                entry.duplicateCopies = (Array.isArray(entry.duplicateCopies) ? entry.duplicateCopies : [])
+                    .filter((r) => String(r?.id) !== String(remainingLocalDup.dup_record_id));
+                entry._dupMutatedAt = Date.now();
+                localFilesMap.set(String(entry.mediaId), entry);
+                await this._persistIndex();
+                notifyListeners();
+                return true;
+            }
+        }
+
+        // Case D: Separate standalone item -> delete normally from local + Google Drive
+        return await this.deleteLocalMedia(copyItem, { deleteFromDrive: true });
     },
 
     /**
