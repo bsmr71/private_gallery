@@ -10,12 +10,14 @@ import {
     Dimensions,
     ScrollView,
     Platform,
+    Switch,
 } from 'react-native';
 import { BlurView } from 'expo-blur';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import SFSymbol from './SFSymbol';
 import { LocalVaultService } from '../services/localVaultService';
 import { DeviceGalleryService } from '../services/deviceGalleryService';
+import { StorageService } from '../services/storage';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -30,6 +32,7 @@ export default function LocalOfflineSyncModal({
     const [localCount, setLocalCount] = useState(0);
     const [vaultUsage, setVaultUsage] = useState({ formatted: '0 MB', count: 0 });
     const [downloading, setDownloading] = useState(false);
+    const [wifiOnlyDownload, setWifiOnlyDownload] = useState(false);
     const [progress, setProgress] = useState({
         current: 0,
         total: 0,
@@ -52,8 +55,10 @@ export default function LocalOfflineSyncModal({
             await LocalVaultService.syncNativeDownloadState();
             const count = LocalVaultService.getLocalCount();
             const usage = await LocalVaultService.getVaultStorageUsage();
+            const wifiOnly = await StorageService.getWifiOnlyDownload();
             setLocalCount(count);
             setVaultUsage(usage);
+            setWifiOnlyDownload(wifiOnly);
 
             const running = LocalVaultService.isDownloadAllRunning();
             setDownloading(running);
@@ -202,6 +207,11 @@ export default function LocalOfflineSyncModal({
         );
     };
 
+    const handleToggleWifiOnlyDownload = async (val) => {
+        setWifiOnlyDownload(val);
+        await StorageService.setWifiOnlyDownload(val);
+    };
+
     const handleCancelDownload = () => {
         Alert.alert(
             'Batalkan Unduhan?',
@@ -341,6 +351,24 @@ export default function LocalOfflineSyncModal({
                                 </View>
                             )}
                         </View>
+                    </View>
+
+                    {/* Network Preference Toggle: Download on Wi-Fi Only vs Cellular + Wi-Fi */}
+                    <View style={styles.networkToggleCard}>
+                        <View style={{ flex: 1, marginRight: 12 }}>
+                            <Text style={styles.networkToggleTitle}>Unduh Hanya Lewat Wi-Fi</Text>
+                            <Text style={styles.networkToggleSub}>
+                                {wifiOnlyDownload
+                                    ? 'Aktif — unduhan dijeda saat memakai data seluler & lanjut otomatis di Wi-Fi'
+                                    : 'Nonaktif — unduhan berjalan di Wi-Fi maupun Data Seluler (4G/5G)'}
+                            </Text>
+                        </View>
+                        <Switch
+                            value={wifiOnlyDownload}
+                            onValueChange={handleToggleWifiOnlyDownload}
+                            trackColor={{ false: '#3A3A3C', true: '#30D158' }}
+                            thumbColor="#ffffff"
+                        />
                     </View>
 
                     {/* Progress Bar 1: Downloading to App Cache */}
@@ -566,6 +594,29 @@ const styles = StyleSheet.create({
         marginBottom: 16,
         borderWidth: 1,
         borderColor: 'rgba(255, 255, 255, 0.08)',
+    },
+    networkToggleCard: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        backgroundColor: '#1C1C1E',
+        borderRadius: 16,
+        paddingHorizontal: 16,
+        paddingVertical: 14,
+        marginBottom: 16,
+        borderWidth: 1,
+        borderColor: 'rgba(255, 255, 255, 0.08)',
+    },
+    networkToggleTitle: {
+        color: '#ffffff',
+        fontSize: 14,
+        fontWeight: '600',
+    },
+    networkToggleSub: {
+        color: '#8E8E93',
+        fontSize: 12,
+        marginTop: 3,
+        lineHeight: 16,
     },
     statRow: {
         flexDirection: 'row',

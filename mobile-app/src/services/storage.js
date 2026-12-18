@@ -229,6 +229,25 @@ export const StorageService = {
         } catch (e) {}
     },
 
+    // Download Wi-Fi Only setting (Default false: allow downloading on BOTH Cellular Data & Wi-Fi!)
+    async getWifiOnlyDownload() {
+        try {
+            const val = await AsyncStorage.getItem('@vault_wifi_only_download');
+            return val === 'true'; // Default false (Wi-Fi & Cellular Data allowed)
+        } catch (e) {
+            return false;
+        }
+    },
+
+    async setWifiOnlyDownload(boolVal) {
+        try {
+            const str = boolVal ? 'true' : 'false';
+            await AsyncStorage.setItem('@vault_wifi_only_download', str);
+            const { CryptoService } = require('./cryptoService');
+            await CryptoService.secureSet('wifi_only_download', str);
+        } catch (e) {}
+    },
+
     // Active Chunk Upload Session Persistence (for resuming interrupted large uploads)
     async getActiveChunkSession(fileUri) {
         try {
