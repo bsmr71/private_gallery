@@ -1175,11 +1175,19 @@ export const LocalVaultService = {
             if (onlyHidden && !isHidden) return;
             if (!onlyHidden && !includeHidden && isHidden) return;
 
-            const isVideo = Boolean(
-                (entry.mimeType && entry.mimeType.includes('video')) ||
-                itemData.type === 'video' ||
-                (entry.filename && entry.filename.match(/\.(mp4|mov|m4v|3gp|webm|mkv|avi)$/i))
+            const hasExplicitImageExt = Boolean(
+                entry.filename && entry.filename.match(/\.(jpg|jpeg|png|webp|gif|heic|heif|bmp)(\.enc)?$/i)
             );
+            const hasExplicitVideoExt = Boolean(
+                entry.filename && entry.filename.match(/\.(mp4|mov|m4v|3gp|webm|mkv|avi)(\.enc)?$/i)
+            );
+            const isVideo = hasExplicitImageExt
+                ? false
+                : Boolean(
+                    hasExplicitVideoExt ||
+                    (entry.mimeType && entry.mimeType.includes('video')) ||
+                    itemData.type === 'video'
+                );
             const safeThumb = (entry.localThumbUri && !entry.localThumbUri.endsWith('.enc'))
                 ? entry.localThumbUri
                 : (!isVideo && !entry.isEncrypted && !entry.localUri.endsWith('.enc') ? entry.localUri : null);

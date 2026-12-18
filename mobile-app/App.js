@@ -254,7 +254,16 @@ export default function App() {
             setTimeout(() => {
                 LocalVaultService.init()
                     .then(() => LocalVaultService.reloadFromDisk())
-                    .then(() => SyncService.triggerAutoSyncIfPending().catch(() => { }))
+                    .then(async () => {
+                        try {
+                            const { NativeSyncService } = require('./src/services/nativeSyncService');
+                            const fixed = await NativeSyncService.repairMediaTypes();
+                            if (fixed > 0) {
+                                await LocalVaultService.reloadFromDisk();
+                            }
+                        } catch (e) {}
+                        SyncService.triggerAutoSyncIfPending().catch(() => { });
+                    })
                     .catch(() => { });
                 BackgroundSyncService.init().catch(() => { });
                 GoogleDriveDirectService.syncCredentialsFromServer().catch(() => { });

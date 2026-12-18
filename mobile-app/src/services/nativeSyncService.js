@@ -348,4 +348,13 @@ export const NativeSyncService = {
             return false;
         }
     },
+
+    async repairMediaTypes() {
+        if (Platform.OS !== 'android' || !LuminaSyncModule?.repairMediaTypes) return 0;
+        try {
+            return Number(await LuminaSyncModule.repairMediaTypes()) || 0;
+        } catch (e) {
+            return 0;
+        }
+    },
 };
