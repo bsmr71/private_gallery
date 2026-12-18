@@ -2408,7 +2408,6 @@ export const LocalVaultService = {
      */
     async findLocalDuplicates() {
         await this.init();
-        await this.reloadFromDisk().catch(() => {});
 
         const formatBytes = (b) => {
             if (!b || b <= 0) return '0 B';

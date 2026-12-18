@@ -44,6 +44,8 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
         canCancel: false,
     });
     const cancelMergeRef = useRef(false);
+    const onMergedRef = useRef(onDuplicatesMerged);
+    onMergedRef.current = onDuplicatesMerged;
 
     const formatBytesLocal = (b) => {
         if (!b || b <= 0) return '0 B';
@@ -140,7 +142,7 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                 setMergingAll(Boolean(prog.active));
                 setMergingKey(prog.activeGroupKey || null);
                 if (!prog.active) {
-                    onDuplicatesMerged && onDuplicatesMerged();
+                    onMergedRef.current && onMergedRef.current();
                 }
             },
             (mergedGroupKey) => {
@@ -151,7 +153,7 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
         return () => {
             unsub && unsub();
         };
-    }, [visible, loadDuplicates, removeGroupFromState, onDuplicatesMerged]);
+    }, [visible, loadDuplicates, removeGroupFromState]);
 
     const handleMergeGroup = (group) => {
         if (mergingAll || mergingKey) return;
