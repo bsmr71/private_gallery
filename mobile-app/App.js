@@ -146,15 +146,13 @@ export default function App() {
     const [initializing, setInitializing] = useState(true);
     const [splashFinished, setSplashFinished] = useState(false);
     const [isLocked, setIsLocked] = useState(false);
+    const [hasUnlockedOnce, setHasUnlockedOnce] = useState(false);
     const [privacyShield, setPrivacyShield] = useState(false);
 
     useEffect(() => {
         // Enforce OS-level FLAG_SECURE: prevents Android task switcher snapshots and screen recording
         ScreenCapture.preventScreenCaptureAsync().catch(() => { });
         (async () => {
-            try {
-                await LocalVaultService.init();
-            } catch (e) { }
             await checkAuth();
         })();
     }, []);
@@ -166,14 +164,17 @@ export default function App() {
             const authenticated = !!token;
             setIsAuthenticated(authenticated);
             if (authenticated) {
-                if (SecurityService.isLockEnabledSync()) {
+                const lockOn = SecurityService.isLockEnabledSync();
+                if (lockOn) {
                     setIsLocked(true);
+                    setHasUnlockedOnce(false);
                     SecurityService.setAppLocked(true);
+                } else {
+                    setHasUnlockedOnce(true);
+                    LocalVaultService.init().catch(() => { });
+                    GoogleDriveDirectService.syncCredentialsFromServer().catch(() => { });
+                    BackgroundSyncService.init().catch(() => { });
                 }
-                // One-time Google Drive credential bootstrap (once cached in Keystore, 100% decoupled from server!)
-                GoogleDriveDirectService.syncCredentialsFromServer().catch(() => { });
-                // Initialize Native AndroidX WorkManager + MediaStore reactive watcher
-                BackgroundSyncService.init().catch(() => { });
             }
         } catch (e) {
             setIsAuthenticated(false);
@@ -207,27 +208,29 @@ export default function App() {
                     }
                 }
             } else if (nextAppState === 'active') {
+                let lockedNow = SecurityService.isAppLocked();
                 if (SecurityService.isLockEnabledSync()) {
                     const timeout = SecurityService.getAutoLockTimeoutSync();
                     if (SecurityService.shouldLockOnForeground(timeout)) {
                         setIsLocked(true);
                         SecurityService.setAppLocked(true);
+                        lockedNow = true;
                     }
                 }
 
-                // Reload vault index from disk in case Native Kotlin WorkManager encrypted/backed up new files while closed!
-                LocalVaultService.reloadFromDisk().then(() => {
-                    SyncService.triggerAutoSyncIfPending().catch(() => { });
-                }).catch(() => { });
-
-                // Re-arm background worker config & refresh Google Drive credentials cache if needed
-                BackgroundSyncService.syncNativeConfig().catch(() => { });
-                GoogleDriveDirectService.syncCredentialsFromServer().catch(() => { });
+                // NEVER choke JS thread with 5,000-item JSON parsing while user is entering their PIN!
+                if (!lockedNow) {
+                    LocalVaultService.reloadFromDisk().then(() => {
+                        SyncService.triggerAutoSyncIfPending().catch(() => { });
+                    }).catch(() => { });
+                    BackgroundSyncService.syncNativeConfig().catch(() => { });
+                    GoogleDriveDirectService.syncCredentialsFromServer().catch(() => { });
+                }
 
                 // Dismiss privacy shield safely after lock state settles
                 setTimeout(() => {
                     setPrivacyShield(false);
-                }, 80);
+                }, 60);
             }
         };
 
@@ -239,12 +242,22 @@ export default function App() {
 
     const handleUnlock = ({ type }) => {
         setIsLocked(false);
+        setHasUnlockedOnce(true);
         setPrivacyShield(false);
         SecurityService.setAppLocked(false);
         if (type === 'decoy') {
             SecurityService.setDecoyMode(true);
         } else {
             SecurityService.setDecoyMode(false);
+            // Defer heavy disk/index reload slightly so unlock transition stays 60 FPS instant!
+            setTimeout(() => {
+                LocalVaultService.init()
+                    .then(() => LocalVaultService.reloadFromDisk())
+                    .then(() => SyncService.triggerAutoSyncIfPending().catch(() => { }))
+                    .catch(() => { });
+                BackgroundSyncService.init().catch(() => { });
+                GoogleDriveDirectService.syncCredentialsFromServer().catch(() => { });
+            }, 120);
         }
     };
 
@@ -267,7 +280,10 @@ export default function App() {
         const lockEn = await SecurityService.isLockEnabled();
         if (lockEn) {
             setIsLocked(true);
+            setHasUnlockedOnce(false);
             SecurityService.setAppLocked(true);
+        } else {
+            setHasUnlockedOnce(true);
         }
     };
 
@@ -279,13 +295,15 @@ export default function App() {
                     <LoginScreen onLoginSuccess={handleLoginSuccess} />
                 ) : (
                     <>
-                        {/* Gallery Navigation Tree - Opaque 0 when locked to completely prevent any frame bleed */}
-                        <View style={[StyleSheet.absoluteFill, { opacity: isLocked ? 0 : 1 }]}>
-                            <NavigationContainer theme={appTheme}>
-                                <StatusBar barStyle="light-content" backgroundColor="#000000" />
-                                <MainTabs onLogout={handleLogout} />
-                            </NavigationContainer>
-                        </View>
+                        {/* Gallery Navigation Tree - Only mounts after first unlock so PIN screen has ZERO background JS lag! */}
+                        {hasUnlockedOnce && (
+                            <View style={[StyleSheet.absoluteFill, { opacity: isLocked ? 0 : 1 }]}>
+                                <NavigationContainer theme={appTheme}>
+                                    <StatusBar barStyle="light-content" backgroundColor="#000000" />
+                                    <MainTabs onLogout={handleLogout} />
+                                </NavigationContainer>
+                            </View>
+                        )}
 
                         {/* Global Status Bar Progress Line Docked Above Tab Bar */}
                         {!isLocked && <SyncStatusBar hidePill={true} />}

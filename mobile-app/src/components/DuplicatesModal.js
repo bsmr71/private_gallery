@@ -15,6 +15,7 @@ import {
 import SFSymbol from './SFSymbol';
 import SecureImage from './SecureImage';
 import { LocalVaultService } from '../services/localVaultService';
+import { NativeSyncService } from '../services/nativeSyncService';
 import { THEME } from '../constants/theme';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -212,11 +213,31 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                             label: 'Menggabungkan Semua Duplikat...',
                             canCancel: true,
                         });
+
+                        // Hold Android ForegroundService + PARTIAL_WAKE_LOCK + WifiLock so merge NEVER stops when screen locks!
+                        let startedFg = false;
+                        try {
+                            await NativeSyncService.ensureBackgroundPermissions?.(false);
+                            await NativeSyncService.startForegroundSync(
+                                'Lumina: Menggabungkan Duplikat',
+                                `Menyiapkan pembersihan ${totalToDelete} salinan ganda...`,
+                                totalToDelete
+                            );
+                            startedFg = true;
+                        } catch (fgErr) {}
+
                         let removed = 0;
                         let mergedGroups = 0;
-                        try {
-                            for (const group of groupsSnapshot) {
-                                if (cancelMergeRef.current) break;
+                        let nextIdx = 0;
+                        let lastNotifMs = 0;
+
+                        const processWorker = async () => {
+                            while (!cancelMergeRef.current) {
+                                const myIdx = nextIdx++;
+                                if (myIdx >= groupsSnapshot.length) break;
+                                const group = groupsSnapshot[myIdx];
+                                if (!group) continue;
+
                                 setMergingKey(group.group_key);
                                 const duplicates = (group.items || []).filter((m) => m.id !== group.keeper_id);
                                 let groupFailed = false;
@@ -229,15 +250,26 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                                         groupFailed = true;
                                     }
                                     const pct = Math.min(100, Math.round((removed / Math.max(1, totalToDelete)) * 100));
+                                    const activeName = dup.original_filename || dup.title || group.filename;
                                     setMergeProgress({
                                         active: true,
                                         current: removed,
                                         total: totalToDelete,
                                         percentage: pct,
-                                        activeFilename: dup.original_filename || dup.title || group.filename,
+                                        activeFilename: activeName,
                                         label: 'Menggabungkan Semua Duplikat...',
                                         canCancel: true,
                                     });
+                                    const now = Date.now();
+                                    if (startedFg && (now - lastNotifMs >= 650 || removed >= totalToDelete)) {
+                                        lastNotifMs = now;
+                                        NativeSyncService.updateForegroundSync(
+                                            `Lumina: Gabung Duplikat (${pct}%)`,
+                                            `${removed} / ${totalToDelete} salinan • ${activeName}`,
+                                            removed,
+                                            totalToDelete
+                                        ).catch(() => {});
+                                    }
                                 }
                                 if (!cancelMergeRef.current && !groupFailed) {
                                     // Card vanishes IMMEDIATELY as soon as this group is merged!
@@ -245,6 +277,12 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                                     mergedGroups++;
                                 }
                             }
+                        };
+
+                        try {
+                            const workerCount = Math.min(3, Math.max(1, groupsSnapshot.length));
+                            await Promise.all(Array.from({ length: workerCount }, () => processWorker()));
+
                             onDuplicatesMerged && onDuplicatesMerged();
                             if (cancelMergeRef.current) {
                                 Alert.alert('Penggabungan Dihentikan', `${removed} salinan ganda dari ${mergedGroups} kelompok sudah berhasil digabungkan.`);
@@ -257,6 +295,12 @@ export default function DuplicatesModal({ visible, onClose, onDuplicatesMerged }
                             setMergingKey(null);
                             setMergingAll(false);
                             setMergeProgress((prev) => ({ ...prev, active: false }));
+                            if (startedFg) {
+                                NativeSyncService.stopForegroundSync({
+                                    successCount: removed,
+                                    failCount: 0,
+                                }).catch(() => {});
+                            }
                         }
                     },
                 },

@@ -502,6 +502,8 @@ export default function LibraryScreen({ route, navigation }) {
     useEffect(() => {
         const subscription = AppState.addEventListener('change', (nextAppState) => {
             if (nextAppState === 'active') {
+                // Skip heavy disk/gallery work while app is locked so PIN keypad stays 60 FPS instant!
+                if (SecurityService.isAppLocked()) return;
                 // Re-attach live background download banner & reload disk index written by Native ForegroundService / WorkManager!
                 LocalVaultService.syncNativeDownloadState().catch(() => {});
                 LocalVaultService.reloadFromDisk().then(() => {
@@ -514,14 +516,14 @@ export default function LibraryScreen({ route, navigation }) {
 
         // Fast lightweight foreground folder watcher (2.5s): detects new Vault folder files instantly without blocking UI!
         const fastWatchInterval = setInterval(() => {
-            if (AppState.currentState === 'active' && !SecurityService.isDecoyMode()) {
+            if (AppState.currentState === 'active' && !SecurityService.isDecoyMode() && !SecurityService.isAppLocked()) {
                 SyncService.scanAndEncryptFolderFast().catch(() => {});
             }
         }, 2500);
 
         // Connectivity & cloud backup check every 20 seconds
         const interval = setInterval(() => {
-            if (AppState.currentState === 'active') {
+            if (AppState.currentState === 'active' && !SecurityService.isAppLocked()) {
                 checkConnectivity();
                 runAutoSync();
             }

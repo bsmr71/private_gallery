@@ -83,7 +83,7 @@ export default function AlbumsScreen({ navigation }) {
     }, [loadLocalAlbums]);
 
     const fetchDuplicateCount = useCallback(async () => {
-        if (SecurityService.isDecoyMode()) return;
+        if (SecurityService.isDecoyMode() || SecurityService.isAppLocked()) return;
         try {
             const res = await LocalVaultService.findLocalDuplicates();
             if (res && res.success) {
@@ -93,23 +93,25 @@ export default function AlbumsScreen({ navigation }) {
     }, []);
 
     useEffect(() => {
-        if (!isDecoy) {
+        if (!isDecoy && !isLocked) {
             fetchAlbums();
             fetchDuplicateCount();
-        } else {
+        } else if (isDecoy) {
             setAlbums([]);
             setModalVisible(false);
             setDuplicateCount(0);
         }
-    }, [isDecoy, fetchAlbums, fetchDuplicateCount]);
+    }, [isDecoy, isLocked, fetchAlbums, fetchDuplicateCount]);
 
     // Live-update album covers & Duplicates badge whenever local vault or duplicateCopies changes!
     useEffect(() => {
-        if (isDecoy) return;
+        if (isDecoy || isLocked) return;
         let timer = null;
         const unsub = LocalVaultService.subscribe(() => {
+            if (SecurityService.isAppLocked()) return;
             if (timer) clearTimeout(timer);
             timer = setTimeout(() => {
+                if (SecurityService.isAppLocked()) return;
                 fetchAlbums();
                 fetchDuplicateCount();
             }, 300);
@@ -118,7 +120,7 @@ export default function AlbumsScreen({ navigation }) {
             if (timer) clearTimeout(timer);
             unsub && unsub();
         };
-    }, [isDecoy, fetchAlbums, fetchDuplicateCount]);
+    }, [isDecoy, isLocked, fetchAlbums, fetchDuplicateCount]);
 
     const onRefresh = () => {
         setRefreshing(true);

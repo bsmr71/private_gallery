@@ -98,7 +98,9 @@ export default function AppLockOverlay({ visible, onUnlock }) {
         <View style={[StyleSheet.absoluteFill, styles.overlayRoot]}>
             <StatusBar barStyle="light-content" backgroundColor="#000000" />
             <View style={styles.container}>
-                <BlurView tint="dark" intensity={100} style={StyleSheet.absoluteFill} />
+                {Platform.OS === 'ios' && (
+                    <BlurView tint="dark" intensity={100} style={StyleSheet.absoluteFill} />
+                )}
 
                 {/* Header Icon & Title */}
                 <View style={styles.header}>
@@ -146,8 +148,8 @@ export default function AppLockOverlay({ visible, onUnlock }) {
                                     styles.keypadBtn,
                                     btn.number === 'del' && styles.keypadUtilityBtn,
                                 ]}
-                                activeOpacity={0.4}
-                                onPress={() => handleKeyPress(btn.number)}
+                                activeOpacity={0.35}
+                                onPressIn={() => handleKeyPress(btn.number)}
                             >
                                 {btn.number === 'del' ? (
                                     <SFSymbol name="delete.left" size={24} color="#ffffff" />
