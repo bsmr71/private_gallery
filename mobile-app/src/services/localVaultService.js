@@ -1018,6 +1018,12 @@ export const LocalVaultService = {
 
                     const existingDisk = byUri.get(mem.localUri) || (mem.sha256 ? bySha.get(mem.sha256) : null);
                     if (existingDisk) {
+                        const aliasSet = new Set([
+                            ...(Array.isArray(existingDisk.aliasDriveIds) ? existingDisk.aliasDriveIds : []),
+                            ...(Array.isArray(mem.aliasDriveIds) ? mem.aliasDriveIds : []),
+                            existingDisk.driveFileId,
+                            mem.driveFileId,
+                        ].filter(Boolean).map(String));
                         const merged = {
                             ...existingDisk,
                             ...mem,
@@ -1025,6 +1031,7 @@ export const LocalVaultService = {
                             thumbDriveId: mem.thumbDriveId || existingDisk.thumbDriveId || null,
                             metaDriveId: mem.metaDriveId || existingDisk.metaDriveId || null,
                             localThumbUri: mem.localThumbUri || existingDisk.localThumbUri || null,
+                            ...(aliasSet.size > 0 ? { aliasDriveIds: Array.from(aliasSet) } : {}),
                         };
                         if (merged.driveFileId) {
                             merged.pendingBackup = false;
