@@ -20,6 +20,7 @@ const SECURE_KEYS = {
 let runtimeDecoyMode = false;
 let runtimeIsLocked = false;
 let lastBackgroundTime = 0;
+let suppressAutoLockUntil = 0;
 
 // In-memory synchronous config cache (0ms lookup, zero async latency)
 let cachedLockEnabled = false;
@@ -304,7 +305,16 @@ export const SecurityService = {
         lastBackgroundTime = Date.now();
     },
 
+    suppressNextAutoLock(durationMs = 15000) {
+        suppressAutoLockUntil = Date.now() + durationMs;
+    },
+
+    isAutoLockSuppressed() {
+        return Date.now() < suppressAutoLockUntil;
+    },
+
     shouldLockOnForeground(timeoutSetting = 'immediately') {
+        if (Date.now() < suppressAutoLockUntil) return false;
         if (!lastBackgroundTime) return true;
         const elapsedSeconds = (Date.now() - lastBackgroundTime) / 1000;
 

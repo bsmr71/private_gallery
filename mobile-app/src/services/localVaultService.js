@@ -2696,6 +2696,186 @@ export const LocalVaultService = {
         return await this.deleteLocalMedia(copyItem, { deleteFromDrive: true });
     },
 
+    // =========================================================================
+    // SINGLETON BACKGROUND DUPLICATE MERGE ENGINE (Survives Lock Screen & Modal Unmount!)
+    // =========================================================================
+    _mergeRunning: false,
+    _mergeCancelled: false,
+    _mergeListeners: new Set(),
+    _mergeGroupDoneListeners: new Set(),
+    _mergeProgress: {
+        active: false,
+        current: 0,
+        total: 0,
+        percentage: 0,
+        activeFilename: '',
+        label: 'Menggabungkan Semua Duplikat...',
+        canCancel: true,
+        mergedGroups: 0,
+        removedCount: 0,
+        activeGroupKey: null,
+    },
+
+    isMergeDuplicatesRunning() {
+        return this._mergeRunning;
+    },
+
+    getMergeProgress() {
+        return { ...this._mergeProgress, active: this._mergeRunning };
+    },
+
+    subscribeMergeProgress(cb, onGroupMerged = null) {
+        if (typeof cb === 'function') this._mergeListeners.add(cb);
+        if (typeof onGroupMerged === 'function') this._mergeGroupDoneListeners.add(onGroupMerged);
+        return () => {
+            if (typeof cb === 'function') this._mergeListeners.delete(cb);
+            if (typeof onGroupMerged === 'function') this._mergeGroupDoneListeners.delete(onGroupMerged);
+        };
+    },
+
+    _notifyMergeProgress() {
+        const snap = this.getMergeProgress();
+        this._mergeListeners.forEach((cb) => {
+            try { cb(snap); } catch (e) {}
+        });
+    },
+
+    cancelMergeDuplicates() {
+        this._mergeCancelled = true;
+    },
+
+    async startMergeAllDuplicates(groupsSnapshot = [], { onComplete } = {}) {
+        if (this._mergeRunning) {
+            this._notifyMergeProgress();
+            return;
+        }
+        if (!Array.isArray(groupsSnapshot) || groupsSnapshot.length === 0) return;
+
+        const { NativeSyncService } = require('./nativeSyncService');
+        this._mergeRunning = true;
+        this._mergeCancelled = false;
+
+        const totalToDelete = groupsSnapshot.reduce(
+            (acc, g) => acc + Math.max(0, (g.items?.length || 1) - 1),
+            0
+        );
+
+        this._mergeProgress = {
+            active: true,
+            current: 0,
+            total: totalToDelete,
+            percentage: 1,
+            activeFilename: 'Memulai penggabungan duplikat...',
+            label: 'Menggabungkan Semua Duplikat...',
+            canCancel: true,
+            mergedGroups: 0,
+            removedCount: 0,
+            activeGroupKey: null,
+        };
+        this._notifyMergeProgress();
+
+        // Hold Android ForegroundService + PARTIAL_WAKE_LOCK + WifiLock WITHOUT opening any OS dialog!
+        let startedFg = false;
+        try {
+            if (NativeSyncService?.startForegroundSync) {
+                await NativeSyncService.startForegroundSync(
+                    'Lumina: Menggabungkan Duplikat',
+                    `Membersihkan ${totalToDelete} salinan ganda...`,
+                    totalToDelete
+                );
+                startedFg = true;
+            }
+        } catch (fgErr) {}
+
+        let removed = 0;
+        let mergedGroups = 0;
+        let nextIdx = 0;
+        let lastNotifMs = 0;
+
+        const processWorker = async () => {
+            while (!this._mergeCancelled) {
+                const myIdx = nextIdx++;
+                if (myIdx >= groupsSnapshot.length) break;
+                const group = groupsSnapshot[myIdx];
+                if (!group) continue;
+
+                const duplicates = (group.items || []).filter((m) => m.id !== group.keeper_id);
+                let groupFailed = false;
+                for (const dup of duplicates) {
+                    if (this._mergeCancelled) break;
+                    try {
+                        await this.deleteDuplicateCopy(dup, group);
+                        removed++;
+                    } catch (e) {
+                        groupFailed = true;
+                    }
+                    const pct = Math.min(100, Math.round((removed / Math.max(1, totalToDelete)) * 100));
+                    const activeName = dup.original_filename || dup.title || group.filename || 'Media';
+                    this._mergeProgress = {
+                        active: true,
+                        current: removed,
+                        total: totalToDelete,
+                        percentage: pct,
+                        activeFilename: activeName,
+                        label: 'Menggabungkan Semua Duplikat...',
+                        canCancel: true,
+                        mergedGroups,
+                        removedCount: removed,
+                        activeGroupKey: group.group_key,
+                    };
+                    this._notifyMergeProgress();
+
+                    const now = Date.now();
+                    if (startedFg && NativeSyncService?.updateForegroundSync && (now - lastNotifMs >= 650 || removed >= totalToDelete)) {
+                        lastNotifMs = now;
+                        NativeSyncService.updateForegroundSync(
+                            `Lumina: Gabung Duplikat (${pct}%)`,
+                            `${removed} / ${totalToDelete} salinan • ${activeName}`,
+                            removed,
+                            totalToDelete
+                        ).catch(() => {});
+                    }
+                }
+
+                if (!this._mergeCancelled && !groupFailed) {
+                    mergedGroups++;
+                    this._mergeGroupDoneListeners.forEach((cb) => {
+                        try { cb(group.group_key); } catch (e) {}
+                    });
+                }
+            }
+        };
+
+        try {
+            const workerCount = Math.min(3, Math.max(1, groupsSnapshot.length));
+            await Promise.all(Array.from({ length: workerCount }, () => processWorker()));
+        } finally {
+            const wasCancelled = this._mergeCancelled;
+            this._mergeRunning = false;
+            this._mergeProgress = {
+                ...this._mergeProgress,
+                active: false,
+                mergedGroups,
+                removedCount: removed,
+                activeGroupKey: null,
+            };
+            this._notifyMergeProgress();
+
+            if (startedFg && NativeSyncService?.stopForegroundSync) {
+                NativeSyncService.stopForegroundSync({
+                    successCount: removed,
+                    failCount: 0,
+                }).catch(() => {});
+            }
+
+            if (typeof onComplete === 'function') {
+                try {
+                    onComplete({ removed, mergedGroups, cancelled: wasCancelled });
+                } catch (e) {}
+            }
+        }
+    },
+
     /**
      * Calculate total storage used by local vault in MB/GB
      */

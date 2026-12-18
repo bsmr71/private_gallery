@@ -266,10 +266,17 @@ export const NativeSyncService = {
      */
     async ensureBackgroundPermissions(promptBattery = true) {
         if (Platform.OS !== 'android') return;
+        const suppressLock = () => {
+            try {
+                const { SecurityService } = require('./securityService');
+                SecurityService.suppressNextAutoLock?.(20000);
+            } catch (e) {}
+        };
         try {
             if (Platform.Version >= 33 && PermissionsAndroid?.PERMISSIONS?.POST_NOTIFICATIONS) {
                 const hasNotif = await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
                 if (!hasNotif) {
+                    suppressLock();
                     await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
                 }
             }
@@ -280,6 +287,7 @@ export const NativeSyncService = {
                 const ignoring = await LuminaSyncModule.isIgnoringBatteryOptimizations();
                 if (!ignoring && LuminaSyncModule?.requestBatteryOptimizationExemption) {
                     didPromptBatteryThisSession = true;
+                    suppressLock();
                     await LuminaSyncModule.requestBatteryOptimizationExemption();
                 }
             } catch (e) {}

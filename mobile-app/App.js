@@ -200,7 +200,8 @@ export default function App() {
                 }
 
                 // Lock SYNCHRONOUSLY before app leaves screen so it is ALREADY locked in background!
-                if (SecurityService.isLockEnabledSync()) {
+                // Skip if suppressed for an internal OS permission/picker dialog!
+                if (SecurityService.isLockEnabledSync() && !SecurityService.isAutoLockSuppressed()) {
                     const timeout = SecurityService.getAutoLockTimeoutSync();
                     if (timeout === 'immediately') {
                         setIsLocked(true);
