@@ -281,6 +281,10 @@ export const SecurityService = {
         return runtimeIsLocked;
     },
 
+    isAppLocked() {
+        return runtimeIsLocked;
+    },
+
     setAppLocked(boolVal) {
         runtimeIsLocked = !!boolVal;
         if (boolVal) {
