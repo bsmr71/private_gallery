@@ -20,6 +20,8 @@ const THUMB_JPEG_QUALITY = 0.88;
 
 // In-memory index cache for 0ms synchronous lookups: Map<mediaId, Entry>
 let localFilesMap = new Map();
+// Track ONLY explicitly deleted local URIs so _persistIndex NEVER wipes entries added by Native Kotlin on disk!
+const explicitlyDeletedUris = new Set();
 // In-memory Drive catalog cache (immune to concurrent disk write races & 0ms filter/scroll!)
 let inMemoryCatalogMap = new Map();
 let catalogLoadedFromDisk = false;
@@ -1067,12 +1069,17 @@ export const LocalVaultService = {
                     }
                 }
 
-                // Remove any deleted URIs that were explicitly removed from localFilesMap in this session
-                const activeMemUris = new Set();
-                for (const v of localFilesMap.values()) {
-                    if (v?.localUri) activeMemUris.add(v.localUri);
+                // ONLY drop URIs that were EXPLICITLY deleted by the user in this session!
+                // NEVER drop entries written to disk by Native Kotlin (VaultDriveDownloadEngine / VaultIngestEngine)!
+                const finalList = Array.from(byUri.values()).filter((e) => e && e.localUri && !explicitlyDeletedUris.has(e.localUri));
+                for (const entry of finalList) {
+                    if (!localFilesMap.has(String(entry.mediaId))) {
+                        localFilesMap.set(String(entry.mediaId), entry);
+                    }
+                    if (entry.driveFileId && !localFilesMap.has(String(entry.driveFileId))) {
+                        localFilesMap.set(String(entry.driveFileId), entry);
+                    }
                 }
-                const finalList = Array.from(byUri.values()).filter((e) => activeMemUris.has(e.localUri));
 
                 const tmpIdx = `${INDEX_FILE}.tmp_${Date.now()}`;
                 await FileSystemLegacy.writeAsStringAsync(tmpIdx, JSON.stringify(finalList));
@@ -2042,6 +2049,7 @@ export const LocalVaultService = {
         }
 
         if (entry) {
+            if (entry.localUri) explicitlyDeletedUris.add(entry.localUri);
             if (entry.mediaId) idsToRemove.add(String(entry.mediaId));
             if (entry.driveFileId) idsToRemove.add(String(entry.driveFileId));
             try {
