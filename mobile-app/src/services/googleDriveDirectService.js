@@ -1173,7 +1173,7 @@ export const GoogleDriveDirectService = {
     },
 
     /**
-     * Permanently delete a single file ID on Google Drive (handles 401 refresh cleanly).
+     * Permanently delete a single file ID on Google Drive (handles 401 refresh + 403 trash fallback cleanly).
      */
     async deleteFileOnDrive(fileId) {
         if (!fileId) return false;
@@ -1187,19 +1187,50 @@ export const GoogleDriveDirectService = {
             });
         };
 
+        const doTrash = async (authToken) => {
+            return await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?supportsAllDrives=true`, {
+                method: 'PATCH',
+                headers: {
+                    Authorization: `Bearer ${authToken}`,
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ trashed: true }),
+            });
+        };
+
         let res = await doDelete(token);
         if (res.status === 401) {
             const refreshed = await this.refreshAccessTokenDirectly();
-            if (refreshed) res = await doDelete(refreshed);
+            if (refreshed) {
+                token = refreshed;
+                res = await doDelete(token);
+            }
         }
-        return res.ok || res.status === 404;
+        if (res.ok || res.status === 404) return true;
+
+        // Fallback for shared folder / non-owner files: move to Trash so trashed=false queries never return it again!
+        try {
+            let trashRes = await doTrash(token);
+            if (trashRes.status === 401) {
+                const refreshed = await this.refreshAccessTokenDirectly();
+                if (refreshed) trashRes = await doTrash(refreshed);
+            }
+            return trashRes.ok || trashRes.status === 404;
+        } catch (e) {
+            return false;
+        }
     },
 
     /**
-     * Delete a media item's .enc, thumbnail, and .meta files directly on Google Drive.
+     * Delete a media item's .enc, alias copies, thumbnail, and .meta files directly on Google Drive.
      */
-    async deleteMediaFilesOnDrive({ driveFileId, thumbDriveId = null, metaDriveId = null } = {}) {
-        const targets = [driveFileId, thumbDriveId, metaDriveId].filter(Boolean);
+    async deleteMediaFilesOnDrive({ driveFileId, aliasDriveIds = [], thumbDriveId = null, metaDriveId = null } = {}) {
+        const targets = Array.from(new Set([
+            driveFileId,
+            ...(Array.isArray(aliasDriveIds) ? aliasDriveIds : []),
+            thumbDriveId,
+            metaDriveId,
+        ].filter(Boolean).map(String)));
         let ok = true;
         for (const id of targets) {
             try {

@@ -108,29 +108,17 @@ export default function PhotoViewerModal({
     const [renameModalVisible, setRenameModalVisible] = useState(false);
     const [renameInput, setRenameInput] = useState('');
     const [downloading, setDownloading] = useState(false);
+    const [deleting, setDeleting] = useState(false);
+    const [videoMenuVisible, setVideoMenuVisible] = useState(false);
     const [filmstripMinimized, setFilmstripMinimized] = useState(false);
 
     const toggleChrome = useCallback(() => {
         setChromeVisible((prev) => !prev);
     }, []);
 
-    // Video-mode action menu (replaces the bottom dock during video playback)
+    // Video-mode action sheet (cross-platform Modal so all 6 actions work on Android — Android Alert only shows 3 buttons!)
     const handleVideoActions = useCallback(() => {
-        const currentItem = itemsRef.current?.[currentIndexRef.current];
-        if (!currentItem) return;
-        Alert.alert(
-            'Aksi Video',
-            null,
-            [
-                { text: '📤 Bagikan', onPress: () => handleShare() },
-                { text: '💾 Unduh ke Perangkat', onPress: () => handleDownload() },
-                { text: currentItem.is_favorite ? '💔 Hapus Favorit' : '❤️ Tambah Favorit', onPress: () => handleToggleFavorite() },
-                { text: 'ℹ️ Info', onPress: () => setInfoVisible(true) },
-                { text: '📁 Pindah ke Album', onPress: () => setAlbumModalVisible(true) },
-                { text: '🗑️ Hapus', style: 'destructive', onPress: () => handleDelete() },
-                { text: 'Batal', style: 'cancel' },
-            ]
-        );
+        setVideoMenuVisible(true);
     }, []);
 
     // Animated 2D vector for smooth swipe gestures (slide X to browse, slide Y to dismiss)
@@ -573,29 +561,33 @@ export default function PhotoViewerModal({
     };
 
     const handleDelete = () => {
-        if (!activeItem) return;
+        if (!activeItem || deleting) return;
 
+        const targetItem = activeItem;
         const doDelete = async (deleteFromDrive) => {
+            setDeleting(true);
             try {
-                await LocalVaultService.deleteLocalMedia(activeItem, { deleteFromDrive });
-                onMediaDeleted && onMediaDeleted(activeItem.id);
+                await LocalVaultService.deleteLocalMedia(targetItem, { deleteFromDrive });
+                onMediaDeleted && onMediaDeleted(targetItem.id);
                 if (items.length <= 1) {
                     onClose();
                 } else if (currentIndex >= items.length - 1) {
                     setCurrentIndex((prev) => Math.max(0, prev - 1));
                 }
             } catch (e) {
-                Alert.alert('Gagal', 'Tidak dapat menghapus media');
+                Alert.alert('Gagal', e?.message || 'Tidak dapat menghapus media');
+            } finally {
+                setDeleting(false);
             }
         };
 
         Alert.alert(
             'Hapus Media?',
-            `Pilih tindakan untuk "${activeItem.title}":`,
+            `Pilih tindakan untuk "${targetItem.title || targetItem.original_filename || 'media ini'}":`,
             [
                 { text: 'Batal', style: 'cancel' },
                 {
-                    text: 'Hapus dari HP Saja (Tetap di Drive)',
+                    text: 'Hapus di HP Saja',
                     onPress: () => doDelete(false),
                 },
                 {
@@ -792,11 +784,37 @@ export default function PhotoViewerModal({
                                     {currentIndex + 1} / {items.length}
                                 </Text>
                             </View>
+                            {/* Direct Delete button always visible for BOTH Photos & Videos! */}
+                            <TouchableOpacity
+                                style={[styles.minimizeHeaderBtn, { backgroundColor: 'rgba(255, 69, 58, 0.2)', borderColor: 'rgba(255, 69, 58, 0.45)' }]}
+                                onPress={handleDelete}
+                                disabled={deleting}
+                                activeOpacity={0.7}
+                                hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                                accessibilityLabel="Hapus media"
+                            >
+                                {deleting ? (
+                                    <ActivityIndicator size="small" color="#FF453A" />
+                                ) : (
+                                    <SFSymbol name="trash" size={14} color="#FF453A" />
+                                )}
+                            </TouchableOpacity>
+                            {isCurrentVideo && (
+                                <TouchableOpacity
+                                    style={styles.minimizeHeaderBtn}
+                                    onPress={handleVideoActions}
+                                    activeOpacity={0.7}
+                                    hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                                    accessibilityLabel="Opsi video"
+                                >
+                                    <SFSymbol name="ellipsis" size={14} color="#ffffff" />
+                                </TouchableOpacity>
+                            )}
                             <TouchableOpacity
                                 style={styles.minimizeHeaderBtn}
                                 onPress={toggleChrome}
                                 activeOpacity={0.7}
-                                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                                hitSlop={{ top: 8, bottom: 8, left: 6, right: 8 }}
                                 accessibilityLabel="Minimalkan menu"
                             >
                                 <SFSymbol name="arrow.down.right.and.arrow.up.left" size={13} color="#cbd5e1" />
@@ -903,6 +921,60 @@ export default function PhotoViewerModal({
                         }
                     }}
                 />
+
+                {/* Cross-Platform Video Action Sheet Modal (All 6 options work cleanly on Android & iOS!) */}
+                <Modal
+                    visible={videoMenuVisible}
+                    transparent
+                    animationType="fade"
+                    onRequestClose={() => setVideoMenuVisible(false)}
+                >
+                    <Pressable
+                        style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.65)', justifyContent: 'flex-end', paddingHorizontal: 14, paddingBottom: Math.max(insets.bottom, 18) + 8 }}
+                        onPress={() => setVideoMenuVisible(false)}
+                    >
+                        <View style={{ backgroundColor: '#1C1C1E', borderRadius: 20, overflow: 'hidden', borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)' }}>
+                            <View style={{ paddingVertical: 12, paddingHorizontal: 16, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: 'rgba(255,255,255,0.1)' }}>
+                                <Text style={{ color: '#8E8E93', fontSize: 12, fontWeight: '600', textAlign: 'center' }} numberOfLines={1}>
+                                    {activeItem?.title || 'Opsi Video'}
+                                </Text>
+                            </View>
+                            {[
+                                { label: 'Simpan / Bagikan', icon: 'square.and.arrow.up', color: '#0A84FF', onPress: () => { setVideoMenuVisible(false); handleDownload(); } },
+                                { label: activeItem?.is_favorite ? 'Hapus dari Favorit' : 'Tambah ke Favorit', icon: 'heart', color: '#FF375F', onPress: () => { setVideoMenuVisible(false); handleToggleFavorite(); } },
+                                { label: 'Pindah / Salin ke Album', icon: 'folder', color: '#0A84FF', onPress: () => { setVideoMenuVisible(false); setAlbumModalVisible(true); } },
+                                { label: 'Info & Ubah Nama', icon: 'info.circle', color: '#ffffff', onPress: () => { setVideoMenuVisible(false); setInfoVisible(true); } },
+                                { label: 'Hapus Video', icon: 'trash', color: '#FF453A', onPress: () => { setVideoMenuVisible(false); handleDelete(); } },
+                            ].map((act, idx) => (
+                                <TouchableOpacity
+                                    key={act.label}
+                                    style={{
+                                        flexDirection: 'row',
+                                        alignItems: 'center',
+                                        paddingVertical: 14,
+                                        paddingHorizontal: 18,
+                                        borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
+                                        borderTopColor: 'rgba(255,255,255,0.08)',
+                                    }}
+                                    onPress={act.onPress}
+                                    activeOpacity={0.7}
+                                >
+                                    <SFSymbol name={act.icon} size={17} color={act.color} style={{ marginRight: 12 }} />
+                                    <Text style={{ color: act.color === '#FF453A' ? '#FF453A' : '#ffffff', fontSize: 15, fontWeight: '600' }}>
+                                        {act.label}
+                                    </Text>
+                                </TouchableOpacity>
+                            ))}
+                        </View>
+                        <TouchableOpacity
+                            style={{ marginTop: 10, backgroundColor: '#2C2C2E', borderRadius: 16, paddingVertical: 14, alignItems: 'center' }}
+                            onPress={() => setVideoMenuVisible(false)}
+                            activeOpacity={0.8}
+                        >
+                            <Text style={{ color: '#0A84FF', fontSize: 15, fontWeight: '700' }}>Batal</Text>
+                        </TouchableOpacity>
+                    </Pressable>
+                </Modal>
 
                 {/* Cross-Platform Rename Modal (works on Android & iOS) */}
                 <Modal

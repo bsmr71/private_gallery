@@ -77,6 +77,7 @@ export default function LibraryScreen({ route, navigation }) {
     // Multi-select state
     const [isSelectMode, setIsSelectMode] = useState(false);
     const [selectedIds, setSelectedIds] = useState([]);
+    const [batchDeleting, setBatchDeleting] = useState(false);
     const [uploading, setUploading] = useState(false);
     const [uploadModalVisible, setUploadModalVisible] = useState(false);
     const [filterTab, setFilterTab] = useState('all');
@@ -601,19 +602,45 @@ export default function LibraryScreen({ route, navigation }) {
     };
 
     const handleBatchDelete = () => {
-        if (selectedIds.length === 0) return;
+        if (selectedIds.length === 0 || batchDeleting) return;
         const selectedItems = displayedItems.filter((it) => selectedIds.includes(it.id));
 
         const executeDelete = async (deleteFromDrive) => {
+            setBatchDeleting(true);
             try {
-                for (const item of selectedItems) {
-                    await LocalVaultService.deleteLocalMedia(item, { deleteFromDrive });
+                const deletedIdSet = new Set();
+                let idx = 0;
+                const worker = async () => {
+                    while (idx < selectedItems.length) {
+                        const item = selectedItems[idx++];
+                        if (!item) break;
+                        try {
+                            await LocalVaultService.deleteLocalMedia(item, { deleteFromDrive });
+                            deletedIdSet.add(String(item.id));
+                        } catch (e) {}
+                    }
+                };
+                const concurrency = Math.min(3, Math.max(1, selectedItems.length));
+                await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+                // Immediately remove deleted items from grid state so they disappear in 0ms!
+                if (deleteFromDrive && deletedIdSet.size > 0) {
+                    setMediaItems((prev) => prev.filter((m) => !deletedIdSet.has(String(m.id))));
                 }
                 setSelectedIds([]);
                 setIsSelectMode(false);
+                setLocalVaultVer((v) => v + 1);
                 fetchMedia(1, true);
+                Alert.alert(
+                    'Berhasil Dihapus',
+                    deleteFromDrive
+                        ? `${deletedIdSet.size} media berhasil dihapus permanen dari HP & Google Drive.`
+                        : `${deletedIdSet.size} media berhasil dihapus dari memori cache HP.`
+                );
             } catch (e) {
                 Alert.alert('Gagal', 'Tidak dapat menghapus item terpilih');
+            } finally {
+                setBatchDeleting(false);
             }
         };
 
@@ -623,7 +650,7 @@ export default function LibraryScreen({ route, navigation }) {
             [
                 { text: 'Batal', style: 'cancel' },
                 {
-                    text: 'Hapus di HP Saja (Tetap di Drive)',
+                    text: 'Hapus di HP Saja',
                     onPress: () => executeDelete(false),
                 },
                 {
@@ -1274,10 +1301,10 @@ export default function LibraryScreen({ route, navigation }) {
                 />
             )}
 
-            {/* Multi-Select Floating Action Bar (Floats above tab bar) */}
+            {/* Multi-Select Floating 2-Row Glass Action Bar (All 5 options always visible & never cut off!) */}
             {isSelectMode && (
                 <View style={[styles.floatingSelectBar, { bottom: Math.max(insets.bottom, 16) + 64 }]}>
-                    <View style={styles.floatingBarLeft}>
+                    <View style={styles.floatingSelectHeaderRow}>
                         <TouchableOpacity
                             style={styles.selectToggleBtn}
                             onPress={handleToggleSelectAll}
@@ -1290,59 +1317,11 @@ export default function LibraryScreen({ route, navigation }) {
                                     : 'Pilih Semua'}
                             </Text>
                         </TouchableOpacity>
-                        <Text style={styles.selectCountText}>{selectedIds.length} Dipilih</Text>
-                    </View>
 
-                    <View style={styles.floatingBarRight}>
-                        {selectedIds.length > 0 && (
-                            <>
-                                <TouchableOpacity
-                                    style={styles.barActionBtn}
-                                    onPress={handleExportSelectedToPhoneGallery}
-                                    activeOpacity={0.7}
-                                    hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                                >
-                                    <SFSymbol name="photo.on.rectangle" size={14} color="#0A84FF" />
-                                    <Text style={[styles.barActionText, { color: '#0A84FF' }]}>Ke Galeri HP</Text>
-                                </TouchableOpacity>
-                                <TouchableOpacity
-                                    style={styles.barActionBtn}
-                                    onPress={handleCacheSelectedToAppVault}
-                                    activeOpacity={0.7}
-                                    hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                                >
-                                    <SFSymbol name="bolt.fill" size={14} color="#30D158" />
-                                    <Text style={[styles.barActionText, { color: '#30D158' }]}>Cache App</Text>
-                                </TouchableOpacity>
-                                <TouchableOpacity
-                                    style={styles.barActionBtn}
-                                    onPress={() => setAlbumPickerVisible(true)}
-                                    activeOpacity={0.7}
-                                    hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                                >
-                                    <SFSymbol name="folder" size={14} color="#0A84FF" />
-                                    <Text style={[styles.barActionText, { color: '#0A84FF' }]}>Album</Text>
-                                </TouchableOpacity>
-                                <TouchableOpacity
-                                    style={styles.barActionBtn}
-                                    onPress={handleLockSelectedToVault}
-                                    activeOpacity={0.7}
-                                    hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                                >
-                                    <SFSymbol name="lock.fill" size={14} color="#FF9F0A" />
-                                    <Text style={[styles.barActionText, { color: '#FF9F0A' }]}>Kunci</Text>
-                                </TouchableOpacity>
-                                <TouchableOpacity
-                                    style={styles.barActionBtn}
-                                    onPress={handleBatchDelete}
-                                    activeOpacity={0.7}
-                                    hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                                >
-                                    <SFSymbol name="trash" size={15} color="#FF453A" />
-                                    <Text style={[styles.barActionText, { color: '#FF453A' }]}>Hapus</Text>
-                                </TouchableOpacity>
-                            </>
-                        )}
+                        <Text style={styles.selectCountText}>
+                            {batchDeleting ? 'Menghapus...' : `${selectedIds.length} Dipilih`}
+                        </Text>
+
                         <TouchableOpacity
                             style={styles.barDoneBtn}
                             onPress={() => {
@@ -1355,6 +1334,64 @@ export default function LibraryScreen({ route, navigation }) {
                             <Text style={styles.barDoneText}>Selesai</Text>
                         </TouchableOpacity>
                     </View>
+
+                    {selectedIds.length > 0 && (
+                        <View style={styles.floatingSelectActionsRow}>
+                            <TouchableOpacity
+                                style={styles.barActionItem}
+                                onPress={handleExportSelectedToPhoneGallery}
+                                disabled={batchDeleting}
+                                activeOpacity={0.7}
+                            >
+                                <SFSymbol name="photo.on.rectangle" size={18} color="#0A84FF" />
+                                <Text style={[styles.barActionLabel, { color: '#0A84FF' }]} numberOfLines={1}>Galeri HP</Text>
+                            </TouchableOpacity>
+
+                            <TouchableOpacity
+                                style={styles.barActionItem}
+                                onPress={handleCacheSelectedToAppVault}
+                                disabled={batchDeleting}
+                                activeOpacity={0.7}
+                            >
+                                <SFSymbol name="bolt.fill" size={18} color="#30D158" />
+                                <Text style={[styles.barActionLabel, { color: '#30D158' }]} numberOfLines={1}>Offline</Text>
+                            </TouchableOpacity>
+
+                            <TouchableOpacity
+                                style={styles.barActionItem}
+                                onPress={() => setAlbumPickerVisible(true)}
+                                disabled={batchDeleting}
+                                activeOpacity={0.7}
+                            >
+                                <SFSymbol name="folder" size={18} color="#0A84FF" />
+                                <Text style={[styles.barActionLabel, { color: '#0A84FF' }]} numberOfLines={1}>Album</Text>
+                            </TouchableOpacity>
+
+                            <TouchableOpacity
+                                style={styles.barActionItem}
+                                onPress={handleLockSelectedToVault}
+                                disabled={batchDeleting}
+                                activeOpacity={0.7}
+                            >
+                                <SFSymbol name="lock.fill" size={18} color="#FF9F0A" />
+                                <Text style={[styles.barActionLabel, { color: '#FF9F0A' }]} numberOfLines={1}>Kunci</Text>
+                            </TouchableOpacity>
+
+                            <TouchableOpacity
+                                style={[styles.barActionItem, { backgroundColor: 'rgba(255, 69, 58, 0.14)' }]}
+                                onPress={handleBatchDelete}
+                                disabled={batchDeleting}
+                                activeOpacity={0.7}
+                            >
+                                {batchDeleting ? (
+                                    <ActivityIndicator size="small" color="#FF453A" />
+                                ) : (
+                                    <SFSymbol name="trash" size={18} color="#FF453A" />
+                                )}
+                                <Text style={[styles.barActionLabel, { color: '#FF453A' }]} numberOfLines={1}>Hapus</Text>
+                            </TouchableOpacity>
+                        </View>
+                    )}
                 </View>
             )}
 
@@ -1842,22 +1879,48 @@ const styles = StyleSheet.create({
     floatingSelectBar: {
         position: 'absolute',
         alignSelf: 'center',
-        width: '92%',
-        backgroundColor: 'rgba(28, 28, 34, 0.96)',
+        width: '94%',
+        backgroundColor: 'rgba(24, 24, 30, 0.97)',
         borderRadius: 20,
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'space-between',
         paddingVertical: 10,
-        paddingHorizontal: 14,
+        paddingHorizontal: 12,
         borderWidth: 1,
         borderColor: 'rgba(255, 255, 255, 0.16)',
         shadowColor: '#000000',
         shadowOffset: { width: 0, height: 6 },
-        shadowOpacity: 0.5,
-        shadowRadius: 12,
-        elevation: 12,
+        shadowOpacity: 0.55,
+        shadowRadius: 14,
+        elevation: 14,
         zIndex: 999,
+    },
+    floatingSelectHeaderRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+    },
+    floatingSelectActionsRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        marginTop: 10,
+        paddingTop: 10,
+        borderTopWidth: StyleSheet.hairlineWidth,
+        borderTopColor: 'rgba(255, 255, 255, 0.12)',
+        gap: 6,
+    },
+    barActionItem: {
+        flex: 1,
+        alignItems: 'center',
+        justifyContent: 'center',
+        paddingVertical: 8,
+        paddingHorizontal: 4,
+        borderRadius: 12,
+        backgroundColor: 'rgba(255, 255, 255, 0.06)',
+        gap: 4,
+    },
+    barActionLabel: {
+        fontSize: 10.5,
+        fontWeight: '600',
     },
     floatingBarLeft: {
         flexDirection: 'row',

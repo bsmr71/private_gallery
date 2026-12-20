@@ -2028,15 +2028,17 @@ export const LocalVaultService = {
         const entry = this._resolveEntry(mediaIdOrItem);
         const objItem = typeof mediaIdOrItem === 'object' ? mediaIdOrItem : null;
         const driveId = entry?.driveFileId || objItem?.drive_file_id || null;
+        const aliasDriveIds = Array.isArray(entry?.aliasDriveIds) ? entry.aliasDriveIds.filter(Boolean).map(String) : [];
         const thumbDriveId = entry?.thumbDriveId || objItem?.thumb_drive_id || null;
         const metaDriveId = entry?.metaDriveId || objItem?.meta_drive_id || null;
 
-        // 1. Delete from Google Drive directly if requested
-        if (deleteFromDrive && driveId) {
+        // 1. Delete from Google Drive directly if requested (including ALL aliasDriveIds so it NEVER comes back!)
+        if (deleteFromDrive && (driveId || aliasDriveIds.length > 0)) {
             try {
                 const { GoogleDriveDirectService } = require('./googleDriveDirectService');
                 await GoogleDriveDirectService.deleteMediaFilesOnDrive({
                     driveFileId: driveId,
+                    aliasDriveIds,
                     thumbDriveId,
                     metaDriveId,
                     originalFilename: entry?.filename || objItem?.original_filename || null,
@@ -2055,6 +2057,7 @@ export const LocalVaultService = {
             if (objItem.local_media_id) idsToRemove.add(String(objItem.local_media_id));
             if (objItem.drive_file_id) idsToRemove.add(String(objItem.drive_file_id));
         }
+        aliasDriveIds.forEach((aid) => idsToRemove.add(aid));
 
         if (entry) {
             if (entry.localUri) explicitlyDeletedUris.add(entry.localUri);
@@ -2065,10 +2068,20 @@ export const LocalVaultService = {
                 if (entry.localThumbUri && entry.localThumbUri !== entry.localUri) {
                     await FileSystemLegacy.deleteAsync(entry.localThumbUri, { idempotent: true });
                 }
+                if (entry.mediaId) {
+                    const safeKey = String(entry.mediaId).replace(/[^a-zA-Z0-9._-]/g, '_');
+                    await FileSystemLegacy.deleteAsync(`${VAULT_DIR}thumb_v${THUMB_VERSION}_${safeKey}.jpg`, { idempotent: true });
+                    await FileSystemLegacy.deleteAsync(`${VAULT_DIR}thumb_${entry.mediaId}.jpg`, { idempotent: true });
+                }
             } catch (e) { }
 
             for (const [k, v] of Array.from(localFilesMap.entries())) {
-                if (v && v.localUri === entry.localUri) {
+                if (
+                    v &&
+                    (v.localUri === entry.localUri ||
+                        (entry.sha256 && v.sha256 === entry.sha256) ||
+                        idsToRemove.has(String(k)))
+                ) {
                     localFilesMap.delete(k);
                 }
             }
