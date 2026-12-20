@@ -1289,7 +1289,7 @@ export const SyncService = {
                                 try {
                                     await CryptoService.decryptFile(rawThumbTmp, decThumbTmp);
                                     tempThumbUri = decThumbTmp;
-                                    FileSystemLegacy.deleteAsync(rawThumbTmp, { idempotent: true }).catch(() => {});
+                                    FileSystemLegacy.deleteAsync(rawThumbTmp, { idempotent: true }).catch(() => { });
                                 } catch (decErr) {
                                     tempThumbUri = rawThumbTmp;
                                 }

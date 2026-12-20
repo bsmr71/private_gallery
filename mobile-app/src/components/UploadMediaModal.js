@@ -200,14 +200,14 @@ export default function UploadMediaModal({
                                 quality: 0.88,
                             });
                             thumbnailUri = thumb?.uri || null;
-                        } catch (vtErr) {}
+                        } catch (vtErr) { }
                     }
                     let fileSize = asset.fileSize || 0;
                     if (!fileSize && asset.uri) {
                         try {
                             const info = await FileSystemLegacy.getInfoAsync(asset.uri);
                             if (info.exists) fileSize = info.size || 0;
-                        } catch (e) {}
+                        } catch (e) { }
                     }
                     convertedList.push({
                         id: `file_${Date.now()}_${i}`,
@@ -233,7 +233,7 @@ export default function UploadMediaModal({
                         try {
                             const info = await FileSystemLegacy.getInfoAsync(asset.uri);
                             if (info.exists) originalSize = info.size || 0;
-                        } catch (e) {}
+                        } catch (e) { }
                     }
                     const rawName = asset.fileName || asset.filename || asset.uri?.split('/').pop() || `photo_${Date.now()}_${i}.jpg`;
                     const ext = rawName.includes('.') ? rawName.split('.').pop().toLowerCase() : 'jpg';
@@ -292,7 +292,7 @@ export default function UploadMediaModal({
         let gToken = null;
         try {
             gToken = await GoogleDriveDirectService.getValidAccessToken();
-        } catch (e) {}
+        } catch (e) { }
 
         for (let i = 0; i < total; i++) {
             const currentItem = stagedFiles[i];
@@ -373,7 +373,7 @@ export default function UploadMediaModal({
                             backedUpCount++;
                         }
                     } catch (backupErr) {
-                        await LocalVaultService.updateBackupState(effectiveId, { backupStatus: 'pending_backup' }).catch(() => {});
+                        await LocalVaultService.updateBackupState(effectiveId, { backupStatus: 'pending_backup' }).catch(() => { });
                         console.warn(`[UploadModal] Backup deferred for ${currentItem.name}:`, backupErr?.message || backupErr);
                     }
                 }
