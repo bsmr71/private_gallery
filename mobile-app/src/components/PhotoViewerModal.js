@@ -110,6 +110,7 @@ export default function PhotoViewerModal({
     const [downloading, setDownloading] = useState(false);
     const [deleting, setDeleting] = useState(false);
     const [videoMenuVisible, setVideoMenuVisible] = useState(false);
+    const [saveMenuVisible, setSaveMenuVisible] = useState(false);
     const [filmstripMinimized, setFilmstripMinimized] = useState(false);
 
     const toggleChrome = useCallback(() => {
@@ -453,111 +454,96 @@ export default function PhotoViewerModal({
         }
     };
 
-    const handleShare = async () => {
-        if (!activeItem) return;
+    const handleShareFile = async () => {
+        if (!activeItem || downloading) return;
+        setDownloading(true);
         try {
-            await Share.share({
-                title: activeItem.title,
-                message: `Lihat media ini: ${activeItem.stream_url || activeItem.download_url}`,
-                url: activeItem.stream_url,
-            });
-        } catch (e) {}
+            let shareTargetUri = await LocalVaultService.getPlayableLocalUri(activeItem);
+            if (!shareTargetUri && activeItem.drive_file_id) {
+                await LocalVaultService.cacheMediaFromCloud(activeItem);
+                shareTargetUri = await LocalVaultService.getPlayableLocalUri(activeItem);
+            }
+            const isVideo = Boolean(
+                activeItem.type === 'video' ||
+                (activeItem.mime_type && activeItem.mime_type.includes('video'))
+            );
+            const rawFilename = String(activeItem.original_filename || activeItem.title || `media_${activeItem.id}`).replace(/\.enc$/i, '');
+            const ext = isVideo ? 'mp4' : 'jpg';
+            const filename = rawFilename.includes('.') ? rawFilename : `${rawFilename}.${ext}`;
+            const safeLocalName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+
+            if (!shareTargetUri) {
+                const rawUrl = activeItem.download_url || activeItem.stream_url;
+                if (rawUrl) {
+                    const downloadUrl = MediaUrlHelper.resolve(rawUrl);
+                    const tempLocalUri = `${FileSystemLegacy.cacheDirectory}${Date.now()}_${safeLocalName}`;
+                    const downloadRes = await FileSystemLegacy.downloadAsync(downloadUrl, tempLocalUri);
+                    shareTargetUri = downloadRes.uri;
+                } else {
+                    throw new Error('Berkas belum tersedia secara lokal. Hubungkan ke Google Drive terlebih dahulu.');
+                }
+            }
+
+            const isSharingAvailable = await Sharing.isAvailableAsync();
+            if (isSharingAvailable) {
+                await Sharing.shareAsync(shareTargetUri, {
+                    mimeType: activeItem.mime_type || (isVideo ? 'video/mp4' : 'image/jpeg'),
+                    dialogTitle: `Bagikan ${filename}`,
+                    UTI: isVideo ? 'public.movie' : 'public.image',
+                });
+            }
+        } catch (err) {
+            Alert.alert('Gagal Membagikan', err?.message || 'Terjadi kesalahan saat membagikan berkas.');
+        } finally {
+            setDownloading(false);
+        }
+    };
+
+    const handleShare = () => {
+        handleShareFile();
+    };
+
+    const handleSaveToPublicGallery = async () => {
+        if (!activeItem || downloading) return;
+        setDownloading(true);
+        try {
+            const res = await DeviceGalleryService.saveToDeviceGallery(activeItem);
+            if (res.success) {
+                if (res.method === 'mediaLibrary') {
+                    Alert.alert(
+                        'Tersimpan di Galeri HP 🎉',
+                        res.message || 'Foto/video berhasil disimpan ke Galeri HP Anda (Album: Lumina).'
+                    );
+                }
+            } else {
+                Alert.alert('Gagal Menyimpan', res.message || 'Tidak dapat menyimpan ke galeri HP.');
+            }
+        } catch (err) {
+            Alert.alert('Gagal', err?.message || 'Terjadi kesalahan.');
+        } finally {
+            setDownloading(false);
+        }
+    };
+
+    const handleSaveToAppCache = async () => {
+        if (!activeItem || downloading) return;
+        setDownloading(true);
+        try {
+            await LocalVaultService.cacheMediaFromCloud(activeItem);
+            Alert.alert(
+                'Tersimpan di Cache App ⚡',
+                'Berkas berhasil disimpan ke memori internal aplikasi ini agar terbuka seketika tanpa loading. Berkas TIDAK akan muncul di Galeri umum HP Anda (tetap privat).'
+            );
+        } catch (err) {
+            Alert.alert('Gagal', 'Terjadi kesalahan saat menyimpan cache.');
+        } finally {
+            setDownloading(false);
+        }
     };
 
     const handleDownload = () => {
         if (!activeItem || downloading) return;
-
-        Alert.alert(
-            'Simpan & Ekspor Media',
-            'Pilih tujuan penyimpanan berkas ini:',
-            [
-                {
-                    text: '🖼️ Simpan ke Galeri HP (Publik)',
-                    onPress: async () => {
-                        setDownloading(true);
-                        try {
-                            const res = await DeviceGalleryService.saveToDeviceGallery(activeItem);
-                            if (res.success) {
-                                if (res.method === 'mediaLibrary') {
-                                    Alert.alert(
-                                        'Tersimpan di Galeri HP 🎉',
-                                        `Foto/video berhasil disimpan ke aplikasi Galeri bawaan HP Anda (Album: Private Gallery). Anda dapat melihatnya di Google Photos atau Galeri ponsel!`
-                                    );
-                                }
-                            } else {
-                                Alert.alert('Gagal Menyimpan', res.message || 'Tidak dapat menyimpan ke galeri HP.');
-                            }
-                        } catch (err) {
-                            Alert.alert('Gagal', err?.message || 'Terjadi kesalahan.');
-                        } finally {
-                            setDownloading(false);
-                        }
-                    },
-                },
-                {
-                    text: '⚡ Simpan ke Cache App (Anti-Loading)',
-                    onPress: async () => {
-                        setDownloading(true);
-                        try {
-                            await LocalVaultService.cacheMediaFromCloud(activeItem);
-                            Alert.alert(
-                                'Tersimpan di Cache App ⚡',
-                                'Berkas berhasil disimpan ke memori internal aplikasi ini agar terbuka seketika tanpa loading. Berkas TIDAK akan muncul di Galeri umum HP Anda (tetap privat).'
-                            );
-                        } catch (err) {
-                            Alert.alert('Gagal', 'Terjadi kesalahan saat menyimpan cache.');
-                        } finally {
-                            setDownloading(false);
-                        }
-                    },
-                },
-                {
-                    text: '📤 Bagikan Berkas (WhatsApp, dll)',
-                    onPress: async () => {
-                        setDownloading(true);
-                        try {
-                            let shareTargetUri = await LocalVaultService.getPlayableLocalUri(activeItem);
-                            const isVideo = Boolean(
-                                activeItem.type === 'video' ||
-                                (activeItem.mime_type && activeItem.mime_type.includes('video'))
-                            );
-                            const rawFilename = activeItem.original_filename || activeItem.title;
-                            const ext = isVideo ? 'mp4' : 'jpg';
-                            const filename = rawFilename
-                                ? (rawFilename.includes('.') ? rawFilename : `${rawFilename}.${ext}`)
-                                : `media_${activeItem.id}.${ext}`;
-                            const safeLocalName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
-
-                            if (!shareTargetUri) {
-                                const rawUrl = activeItem.download_url || activeItem.stream_url;
-                                if (rawUrl) {
-                                    const downloadUrl = MediaUrlHelper.resolve(rawUrl);
-                                    const tempLocalUri = `${FileSystemLegacy.cacheDirectory}${Date.now()}_${safeLocalName}`;
-                                    const downloadRes = await FileSystemLegacy.downloadAsync(downloadUrl, tempLocalUri);
-                                    shareTargetUri = downloadRes.uri;
-                                } else {
-                                    throw new Error('Berkas belum selesai diunduh ke penyimpanan lokal HP.');
-                                }
-                            }
-
-                            const isSharingAvailable = await Sharing.isAvailableAsync();
-                            if (isSharingAvailable) {
-                                await Sharing.shareAsync(shareTargetUri, {
-                                    mimeType: activeItem.mime_type || (isVideo ? 'video/mp4' : 'image/jpeg'),
-                                    dialogTitle: `Bagikan ${filename}`,
-                                    UTI: isVideo ? 'public.movie' : 'public.image',
-                                });
-                            }
-                        } catch (err) {
-                            Alert.alert('Gagal', err?.message || 'Terjadi kesalahan saat membagikan berkas.');
-                        } finally {
-                            setDownloading(false);
-                        }
-                    },
-                },
-                { text: 'Batal', style: 'cancel' },
-            ]
-        );
+        setSaveMenuVisible(true);
     };
 
     const handleDelete = () => {
@@ -921,6 +907,58 @@ export default function PhotoViewerModal({
                         }
                     }}
                 />
+
+                {/* Cross-Platform Save & Export Action Sheet Modal (All 4 options work cleanly on Android & iOS!) */}
+                <Modal
+                    visible={saveMenuVisible}
+                    transparent
+                    animationType="fade"
+                    onRequestClose={() => setSaveMenuVisible(false)}
+                >
+                    <Pressable
+                        style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.65)', justifyContent: 'flex-end', paddingHorizontal: 14, paddingBottom: Math.max(insets.bottom, 18) + 8 }}
+                        onPress={() => setSaveMenuVisible(false)}
+                    >
+                        <View style={{ backgroundColor: '#1C1C1E', borderRadius: 20, overflow: 'hidden', borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)' }}>
+                            <View style={{ paddingVertical: 12, paddingHorizontal: 16, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: 'rgba(255,255,255,0.1)' }}>
+                                <Text style={{ color: '#8E8E93', fontSize: 12, fontWeight: '600', textAlign: 'center' }} numberOfLines={1}>
+                                    Simpan &amp; Ekspor Media
+                                </Text>
+                            </View>
+                            {[
+                                { label: 'Simpan ke Galeri HP (Album: Lumina)', icon: 'photo.on.rectangle', color: '#0A84FF', onPress: () => { setSaveMenuVisible(false); handleSaveToPublicGallery(); } },
+                                { label: 'Simpan ke Cache App (Anti-Loading)', icon: 'bolt.fill', color: '#30D158', onPress: () => { setSaveMenuVisible(false); handleSaveToAppCache(); } },
+                                { label: 'Bagikan Berkas (WhatsApp, dll)', icon: 'square.and.arrow.up', color: '#ffffff', onPress: () => { setSaveMenuVisible(false); handleShareFile(); } },
+                            ].map((act, idx) => (
+                                <TouchableOpacity
+                                    key={act.label}
+                                    style={{
+                                        flexDirection: 'row',
+                                        alignItems: 'center',
+                                        paddingVertical: 14,
+                                        paddingHorizontal: 18,
+                                        borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
+                                        borderTopColor: 'rgba(255,255,255,0.08)',
+                                    }}
+                                    onPress={act.onPress}
+                                    activeOpacity={0.7}
+                                >
+                                    <SFSymbol name={act.icon} size={17} color={act.color} style={{ marginRight: 12 }} />
+                                    <Text style={{ color: '#ffffff', fontSize: 15, fontWeight: '600' }}>
+                                        {act.label}
+                                    </Text>
+                                </TouchableOpacity>
+                            ))}
+                        </View>
+                        <TouchableOpacity
+                            style={{ marginTop: 10, backgroundColor: '#2C2C2E', borderRadius: 16, paddingVertical: 14, alignItems: 'center' }}
+                            onPress={() => setSaveMenuVisible(false)}
+                            activeOpacity={0.8}
+                        >
+                            <Text style={{ color: '#0A84FF', fontSize: 15, fontWeight: '700' }}>Batal</Text>
+                        </TouchableOpacity>
+                    </Pressable>
+                </Modal>
 
                 {/* Cross-Platform Video Action Sheet Modal (All 6 options work cleanly on Android & iOS!) */}
                 <Modal
