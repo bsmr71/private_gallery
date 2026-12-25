@@ -1,7 +1,10 @@
+import { Platform } from 'react-native';
 import * as FileSystemLegacy from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import * as MediaLibrary from 'expo-media-library/legacy';
 import { LocalVaultService } from './localVaultService';
+import { NativeSyncService } from './nativeSyncService';
+import { SecurityService } from './securityService';
 import { MediaUrlHelper } from './mediaUrl';
 
 export const DeviceGalleryService = {
@@ -36,22 +39,52 @@ export const DeviceGalleryService = {
             (mediaItem.original_filename && mediaItem.original_filename.match(/\.(mp4|mov|m4v)$/i))
         );
         const ext = isVideo ? 'mp4' : 'jpg';
-        const rawFilename = mediaItem.original_filename || mediaItem.title || `media_${mediaItem.id}.${ext}`;
-        const filename = rawFilename.includes('.') ? rawFilename : `${rawFilename}.${ext}`;
+        const cleanRawName = String(mediaItem.original_filename || mediaItem.title || `media_${mediaItem.id}`)
+            .replace(/\.enc$/i, '');
+        const filename = cleanRawName.includes('.') ? cleanRawName : `${cleanRawName}.${ext}`;
         const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
 
         try {
-            // 1. Decrypt local encrypted .enc file via getPlayableLocalUri (works 100% offline & lossless!)
+            await LocalVaultService.init();
+
+            // 1. On Android: use 100% Native MediaStore Exporter (works on Android 7 - 16 / targetSdk 36!)
+            // Directly decrypts local .enc if needed, detects true magic bytes, and commits IS_PENDING 1 -> 0 into Pictures/Lumina or Movies/Lumina!
+            if (Platform.OS === 'android' && NativeSyncService.isNativeGalleryExportAvailable()) {
+                let nativeSourcePath = LocalVaultService.getLocalUri(mediaItem);
+                if (!nativeSourcePath && mediaItem.drive_file_id) {
+                    await LocalVaultService.cacheMediaFromCloud(mediaItem);
+                    nativeSourcePath = LocalVaultService.getLocalUri(mediaItem);
+                }
+                if (!nativeSourcePath) {
+                    nativeSourcePath = await LocalVaultService.getPlayableLocalUri(mediaItem);
+                }
+                if (nativeSourcePath) {
+                    const nativeRes = await NativeSyncService.saveFileToDeviceGallery(
+                        nativeSourcePath,
+                        safeName,
+                        mediaItem.mime_type || (isVideo ? 'video/mp4' : 'image/jpeg')
+                    );
+                    if (nativeRes && nativeRes.success && Number(nativeRes.bytesWritten) > 0) {
+                        return {
+                            success: true,
+                            method: 'mediaLibrary',
+                            uri: nativeRes.uri,
+                            filename: nativeRes.filename,
+                            message: `Berkas berhasil disimpan ke Galeri HP (Album: Lumina / ${nativeRes.filename})`,
+                        };
+                    }
+                }
+            }
+
+            // 2. Fallback / iOS path: Decrypt local encrypted .enc file via getPlayableLocalUri
             let sourceFileUri = await LocalVaultService.getPlayableLocalUri(mediaItem);
             let createdTempExport = false;
 
-            // 2. If cloud-only (on Google Drive, not yet cached locally), pull to local vault then decrypt
             if (!sourceFileUri && mediaItem.drive_file_id) {
                 await LocalVaultService.cacheMediaFromCloud(mediaItem);
                 sourceFileUri = await LocalVaultService.getPlayableLocalUri(mediaItem);
             }
 
-            // 3. Last-resort direct URL fallback if a valid http(s) URL exists
             if (!sourceFileUri) {
                 const rawUrl = mediaItem.download_url || mediaItem.stream_url;
                 if (!rawUrl) {
@@ -72,25 +105,16 @@ export const DeviceGalleryService = {
                 createdTempExport = true;
             }
 
-            // 4. Save directly to Phone's Public MediaLibrary (Google Photos / Galeri HP)
+            // 3. Save to MediaLibrary (iOS / fallback)
             try {
+                SecurityService.suppressNextAutoLock?.(15000);
                 const hasPermission = await this.requestGalleryPermission();
                 if (hasPermission) {
                     const formattedUri = sourceFileUri.startsWith('file:///')
                         ? sourceFileUri
                         : (sourceFileUri.startsWith('file://') ? sourceFileUri.replace('file://', 'file:///') : `file:///${sourceFileUri.replace(/^\/+/, '')}`);
 
-                    const asset = await MediaLibrary.createAssetAsync(formattedUri);
-                    try {
-                        const album = await MediaLibrary.getAlbumAsync('Private Gallery');
-                        if (album) {
-                            await MediaLibrary.addAssetsToAlbumAsync([asset], album, false);
-                        } else {
-                            await MediaLibrary.createAlbumAsync('Private Gallery', asset, false);
-                        }
-                    } catch (albumErr) {
-                        console.log('[DeviceGalleryService] Album add notice:', albumErr?.message);
-                    }
+                    await MediaLibrary.saveToLibraryAsync(formattedUri);
 
                     if (createdTempExport) {
                         FileSystemLegacy.deleteAsync(sourceFileUri, { idempotent: true }).catch(() => {});
@@ -99,7 +123,7 @@ export const DeviceGalleryService = {
                     return {
                         success: true,
                         method: 'mediaLibrary',
-                        message: 'Berkas berhasil disimpan ke Galeri HP (Album: Private Gallery)',
+                        message: 'Berkas berhasil disimpan ke Galeri HP Anda.',
                     };
                 }
             } catch (mediaLibErr) {

@@ -357,4 +357,19 @@ export const NativeSyncService = {
             return 0;
         }
     },
+
+    isNativeGalleryExportAvailable() {
+        return Boolean(Platform.OS === 'android' && LuminaSyncModule && typeof LuminaSyncModule.saveFileToDeviceGallery === 'function');
+    },
+
+    async saveFileToDeviceGallery(sourcePath, displayName = null, mimeType = null) {
+        if (!this.isNativeGalleryExportAvailable()) {
+            throw new Error('Native gallery export unavailable');
+        }
+        return await LuminaSyncModule.saveFileToDeviceGallery(
+            String(sourcePath),
+            displayName ? String(displayName) : null,
+            mimeType ? String(mimeType) : null
+        );
+    },
 };
